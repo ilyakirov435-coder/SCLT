@@ -3,6 +3,8 @@
 ![SCLT lange](assets/banner.svg)
 
 # SCLT Lang
+<img src="assets/py.svg" width="80" alt="Python">
+
 </div>
 
 Declarative DSL and minimal IDE for generating memory-safe C++17 skeletons with AI task markers and post-generation verification (with a modular architecture easily extensible to other target languages).
