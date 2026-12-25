@@ -10,9 +10,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog
 
 import core
-import parser as sclt
 from .editor import CodeEditor, SlimScrollbar, pick_mono_font
-from .highlighter import SyntaxHighlighter
 
 APP_THEMES = {
     "light": {
@@ -35,6 +33,8 @@ APP_THEMES = {
         "console_fg": "#4b5563",
         "anim_line_bg": "#e0f2fe",
         "titlebar_color": 0x00FFFFFF,
+        "border_color": 0x00FFFFFF,
+        "titlebar_text": 0x00374151,
     },
     "dark": {
         "toolbar_bg": "#1c1c1c",
@@ -56,6 +56,8 @@ APP_THEMES = {
         "console_fg": "#d4d4d4",
         "anim_line_bg": "#1e3a5f",
         "titlebar_color": 0x001C1C1C,
+        "border_color": 0x001C1C1C,
+        "titlebar_text": 0x00B4B4B4,
     },
 }
 
@@ -108,9 +110,32 @@ def _apply_windows_titlebar(win: tk.Misc, theme: str) -> None:
         caption_color = ctypes.c_uint(APP_THEMES[theme]["titlebar_color"])
         dwmapi.DwmSetWindowAttribute(
             ctypes.c_void_p(hwnd),
-            ctypes.c_uint(35),
+            ctypes.c_uint(35),  # DWMWA_CAPTION_COLOR
             ctypes.byref(caption_color),
             ctypes.sizeof(caption_color),
+        )
+
+        border_color = ctypes.c_uint(APP_THEMES[theme]["border_color"])
+        dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd),
+            ctypes.c_uint(34),  # DWMWA_BORDER_COLOR
+            ctypes.byref(border_color),
+            ctypes.sizeof(border_color),
+        )
+
+        text_color = ctypes.c_uint(APP_THEMES[theme]["titlebar_text"])
+        dwmapi.DwmSetWindowAttribute(
+            ctypes.c_void_p(hwnd),
+            ctypes.c_uint(36),  # DWMWA_TEXT_COLOR
+            ctypes.byref(text_color),
+            ctypes.sizeof(text_color),
+        )
+
+        ctypes.windll.user32.RedrawWindow(
+            ctypes.c_void_p(hwnd),
+            None,
+            None,
+            0x0001 | 0x0004 | 0x0080,  # RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN
         )
     except Exception:
         pass
@@ -123,8 +148,9 @@ def _extract_error_line(err_msg: str) -> int | None:
     return None
 
 
-def _load_lang_config() -> dict[str, str]:
+def _load_ide_config() -> tuple[dict[str, str], str]:
     langs: dict[str, str] = {}
+    ui_lang = "eng"
     candidates = [
         Path(__file__).resolve().parent / "config.txt",
         core.get_app_dir() / "ide" / "config.txt",
@@ -137,6 +163,13 @@ def _load_lang_config() -> dict[str, str]:
                     line = raw.strip()
                     if not line or line.startswith(("#", "//")):
                         continue
+                    if line.upper().startswith("LANG:"):
+                        val = line.split(":", 1)[1].strip().lower()
+                        if val in ("ru", "rus", "russian"):
+                            ui_lang = "ru"
+                        else:
+                            ui_lang = "eng"
+                        continue
                     if "=" in line:
                         lang_name, gen_name = line.split("=", 1)
                         lang_name = lang_name.strip()
@@ -144,10 +177,10 @@ def _load_lang_config() -> dict[str, str]:
                         if lang_name and gen_name:
                             langs[lang_name] = gen_name
                 if langs:
-                    return langs
+                    return langs, ui_lang
             except OSError:
                 pass
-    return {"cpp": "genCpp"}
+    return {"cpp": "genCpp"}, ui_lang
 
 
 def _clean_pkg_name(gen_module: str) -> str:
@@ -164,7 +197,37 @@ def _load_lang_subpackage(gen_module: str, role: str):
             return importlib.import_module(mod_path)
         except ImportError:
             continue
-    raise ImportError(f"Модуль '{role}' не найден в пакете 'langs.{pkg}'.")
+    raise ImportError(f"Module '{role}' not found in package 'langs.{pkg}'.")
+
+
+def _create_syntax_highlighter(gen_module: str, text_widget: tk.Text, theme: str):
+    pkg = _clean_pkg_name(gen_module)
+    for mod_path in (f"langs.{pkg}.highlighter", f"langs.{pkg}", "ide.highlighter"):
+        try:
+            mod = importlib.import_module(mod_path)
+            cls = getattr(mod, "SyntaxHighlighter", None)
+            if cls is not None:
+                return cls(text_widget, theme=theme)
+        except ImportError:
+            continue
+    raise ImportError(f"SyntaxHighlighter not found in 'langs.{pkg}'.")
+
+
+def _get_prompt_text(gen_module: str, ui_lang: str, kind: str) -> str:
+    pkg = _clean_pkg_name(gen_module)
+    list_name = "COMPILE_PROMPTS" if kind == "comp" else "DECOMPILE_PROMPTS"
+    idx = 1 if ui_lang == "ru" else 0
+    for mod_path in (f"langs.{pkg}.prompts", f"langs.{pkg}"):
+        try:
+            mod = importlib.import_module(mod_path)
+            prompts = getattr(mod, list_name, None)
+            if isinstance(prompts, (list, tuple)) and len(prompts) > idx:
+                return str(prompts[idx])
+            if isinstance(prompts, (list, tuple)) and len(prompts) > 0:
+                return str(prompts[0])
+        except ImportError:
+            continue
+    raise ImportError(f"{list_name} not found in 'langs.{pkg}'.")
 
 
 class MinimalButton(tk.Label):
@@ -211,10 +274,17 @@ class MinimalButton(tk.Label):
 
 
 class AnalysisWindow(tk.Toplevel):
-    def __init__(self, master: tk.Tk, theme: str = "light", gen_module: str = "genCpp") -> None:
+    def __init__(
+        self,
+        master: tk.Tk,
+        theme: str = "light",
+        gen_module: str = "genCpp",
+        ui_lang: str = "eng",
+    ) -> None:
         super().__init__(master)
         self._theme = theme
         self._gen_module = gen_module
+        self._ui_lang = ui_lang
         self.title("SCLT — Analysis")
         self.geometry("1160x740")
         self.minsize(840, 520)
@@ -236,9 +306,14 @@ class AnalysisWindow(tk.Toplevel):
         btn_clear.pack(side="left", padx=2, pady=6)
         self._buttons.append(btn_clear)
 
+        hint_text = (
+            "Сверка input cpp и output cpp"
+            if self._ui_lang == "ru"
+            else "Compare input cpp and output cpp"
+        )
         self.hint_lbl = tk.Label(
             self.toolbar,
-            text="Сверка input cpp и output cpp",
+            text=hint_text,
             font=ui_font,
         )
         self.hint_lbl.pack(side="left", padx=10)
@@ -293,7 +368,7 @@ class AnalysisWindow(tk.Toplevel):
 
         self.input_editor = CodeEditor(self.left_panel, theme=theme)
         self.input_editor.pack(side="top", fill="both", expand=True)
-        self.input_hl = SyntaxHighlighter(self.input_editor.text, theme=theme)
+        self.input_hl = _create_syntax_highlighter(self._gen_module, self.input_editor.text, theme=theme)
         self.input_hl.set_mode("cpp")
         self.input_editor.set_listener(self.input_hl.schedule)
 
@@ -314,16 +389,39 @@ class AnalysisWindow(tk.Toplevel):
 
         self.output_editor = CodeEditor(self.right_panel, theme=theme)
         self.output_editor.pack(side="top", fill="both", expand=True)
-        self.output_hl = SyntaxHighlighter(self.output_editor.text, theme=theme)
+        self.output_hl = _create_syntax_highlighter(self._gen_module, self.output_editor.text, theme=theme)
         self.output_hl.set_mode("cpp")
         self.output_editor.set_listener(self.output_hl.schedule)
 
         self.apply_theme(theme)
         self.after(20, lambda: _apply_windows_titlebar(self, self._theme))
-        self._write_log("Загрузите или вставьте код в оба поля и нажмите Run", kind="info")
+        init_msg = (
+            "Загрузите или вставьте код в оба поля и нажмите Run"
+            if self._ui_lang == "ru"
+            else "Load or paste code into both panes and click Run"
+        )
+        self._write_log(init_msg, kind="info")
 
-    def set_gen_module(self, gen_module: str) -> None:
-        self._gen_module = gen_module
+    def set_context(self, gen_module: str, ui_lang: str) -> None:
+        self._ui_lang = ui_lang
+        self.hint_lbl.configure(
+            text=(
+                "Сверка input cpp и output cpp"
+                if self._ui_lang == "ru"
+                else "Compare input cpp and output cpp"
+            )
+        )
+        if self._gen_module != gen_module:
+            self._gen_module = gen_module
+            self.input_hl = _create_syntax_highlighter(gen_module, self.input_editor.text, theme=self._theme)
+            self.input_hl.set_mode("cpp")
+            self.input_editor.set_listener(self.input_hl.schedule)
+            self.input_hl.refresh()
+
+            self.output_hl = _create_syntax_highlighter(gen_module, self.output_editor.text, theme=self._theme)
+            self.output_hl.set_mode("cpp")
+            self.output_editor.set_listener(self.output_hl.schedule)
+            self.output_hl.refresh()
 
     def apply_theme(self, theme: str) -> None:
         self._theme = theme
@@ -380,11 +478,12 @@ class AnalysisWindow(tk.Toplevel):
         self.log_text.insert("end", text)
         self.log_text.configure(state="disabled")
 
-    def _load_file(self, editor: CodeEditor, hl: SyntaxHighlighter, label: str) -> None:
+    def _load_file(self, editor: CodeEditor, hl, label: str) -> None:
         initial_dir = core.ensure_total()
+        title = f"Загрузить файл для {label}" if self._ui_lang == "ru" else f"Load file for {label}"
         file_path = filedialog.askopenfilename(
             parent=self,
-            title=f"Загрузить файл для {label}",
+            title=title,
             initialdir=str(initial_dir),
             filetypes=[("C++ files", "*.cpp *.hpp *.h *.cc *.cxx"), ("All files", "*.*")],
         )
@@ -393,11 +492,17 @@ class AnalysisWindow(tk.Toplevel):
         try:
             content = Path(file_path).read_text(encoding="utf-8")
         except OSError as exc:
-            self._write_log(f"Ошибка чтения файла: {exc}", kind="err")
+            err_lbl = "Ошибка чтения файла" if self._ui_lang == "ru" else "File read error"
+            self._write_log(f"{err_lbl}: {exc}", kind="err")
             return
         editor.set_text(content)
         hl.refresh()
-        self._write_log(f"Загружен {Path(file_path).name} в {label}", kind="ok")
+        ok_msg = (
+            f"Загружен {Path(file_path).name} в {label}"
+            if self._ui_lang == "ru"
+            else f"Loaded {Path(file_path).name} into {label}"
+        )
+        self._write_log(ok_msg, kind="ok")
 
     def _run_inspector(self) -> None:
         input_code = self.input_editor.get_text()
@@ -406,19 +511,26 @@ class AnalysisWindow(tk.Toplevel):
         try:
             sclti = _load_lang_subpackage(self._gen_module, "inspector")
             inspector_cls = getattr(sclti, "SCLTInspector")
-            inspector = inspector_cls(input_code, output_code)
+            try:
+                inspector = inspector_cls(input_code, output_code, lang=self._ui_lang)
+            except TypeError:
+                inspector = inspector_cls(input_code, output_code)
             score, level = inspector.run_all_checks()
 
             in_funcs, _ = sclti.parse_declarations(sclti.tokenize_cpp(input_code))
             out_funcs, _ = sclti.parse_declarations(sclti.tokenize_cpp(output_code))
             new_funcs = [fn for fn in out_funcs if fn not in in_funcs]
 
-            report = sclti.format_report(inspector, score, level, new_funcs)
+            try:
+                report = sclti.format_report(inspector, score, level, new_funcs, lang=self._ui_lang)
+            except TypeError:
+                report = sclti.format_report(inspector, score, level, new_funcs)
         except Exception as exc:
-            self._write_log(f"Ошибка анализа: {exc}", kind="err")
+            prefix = "Ошибка анализа" if self._ui_lang == "ru" else "Analysis error"
+            self._write_log(f"{prefix}: {exc}", kind="err")
             return
 
-        kind = "ok" if level in ("ВЫСОКИЙ", "СРЕДНИЙ") else "err"
+        kind = "ok" if level in ("ВЫСОКИЙ", "СРЕДНИЙ", "HIGH", "MEDIUM") else "err"
         self._write_log(report, kind=kind)
 
 
@@ -446,7 +558,7 @@ class SCLTApp:
         self._toolbar_buttons: list[MinimalButton] = []
         self._compiling = False
 
-        self.lang_map: dict[str, str] = _load_lang_config()
+        self.lang_map, self.ui_lang = _load_ide_config()
         self.selected_lang: str = next(iter(self.lang_map.keys()), "cpp")
 
         self.total_dir = Path(core.ensure_total()).resolve()
@@ -495,6 +607,14 @@ class SCLTApp:
         btn_analysis.pack(side="left", padx=2, pady=6)
         self._toolbar_buttons.append(btn_analysis)
 
+        self.prompt_btn = MinimalButton(self.toolbar, "Prompt", self._show_prompt_menu, font=ui_font)
+        self.prompt_btn.pack(side="left", padx=2, pady=6)
+        self._toolbar_buttons.append(self.prompt_btn)
+
+        self.prompt_menu = tk.Menu(self.root, tearoff=0, font=ui_font, bd=0, relief="flat")
+        self.prompt_menu.add_command(label="copy comp", command=lambda: self._copy_prompt("comp"))
+        self.prompt_menu.add_command(label="copy decomp", command=lambda: self._copy_prompt("decomp"))
+
         self.theme_btn = MinimalButton(self.toolbar, "Light", self.toggle_theme, font=ui_font)
         self.theme_btn.pack(side="right", padx=(2, 16), pady=6)
         self._toolbar_buttons.append(self.theme_btn)
@@ -503,7 +623,7 @@ class SCLTApp:
         self.lang_btn.pack(side="right", padx=(2, 2), pady=6)
         self._toolbar_buttons.append(self.lang_btn)
 
-        self.lang_menu = tk.Menu(self.root, tearoff=0, font=ui_font)
+        self.lang_menu = tk.Menu(self.root, tearoff=0, font=ui_font, bd=0, relief="flat")
         self._rebuild_lang_menu()
 
         self.cursor_lbl = tk.Label(self.toolbar, text="Ln 1, Col 0", font=("Segoe UI", 8))
@@ -582,7 +702,7 @@ class SCLTApp:
         self.listbox.bind("<Delete>", lambda _e: self.action_delete_entry())
         self.listbox.bind("<F2>", lambda _e: self.action_rename_entry())
 
-        self.file_menu = tk.Menu(self.root, tearoff=0, font=ui_font)
+        self.file_menu = tk.Menu(self.root, tearoff=0, font=ui_font, bd=0, relief="flat")
         self.file_menu.add_command(label="New .cpp File", command=self.action_new)
         self.file_menu.add_command(label="New Folder", command=self.action_new_folder)
         self.file_menu.add_separator()
@@ -593,9 +713,47 @@ class SCLTApp:
 
         self.editor = CodeEditor(self._body, theme=self._theme)
         self.editor.pack(side="left", fill="both", expand=True)
-        self.highlighter = SyntaxHighlighter(self.editor.text, theme=self._theme)
+        gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+        self.highlighter = _create_syntax_highlighter(gen_module, self.editor.text, theme=self._theme)
         self.highlighter.set_mode("sclt")
         self.editor.set_listener(self._on_edit)
+
+    def _reload_config(self) -> None:
+        fresh_map, fresh_lang = _load_ide_config()
+        if fresh_map:
+            self.lang_map = fresh_map
+            if self.selected_lang not in self.lang_map:
+                self.selected_lang = next(iter(self.lang_map.keys()), "cpp")
+                self.lang_btn.configure(text=self.selected_lang)
+            self._rebuild_lang_menu()
+        self.ui_lang = fresh_lang
+
+    def _show_prompt_menu(self) -> None:
+        self._reload_config()
+        x = self.prompt_btn.winfo_rootx()
+        y = self.prompt_btn.winfo_rooty() + self.prompt_btn.winfo_height()
+        try:
+            self.prompt_menu.tk_popup(x, y)
+        finally:
+            self.prompt_menu.grab_release()
+
+    def _copy_prompt(self, kind: str) -> None:
+        self._reload_config()
+        gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+        try:
+            prompt_text = _get_prompt_text(gen_module, self.ui_lang, kind)
+        except Exception as exc:
+            self._log(str(exc), kind="err")
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(prompt_text)
+        self.root.update_idletasks()
+        label = "compile prompt" if kind == "comp" else "decompile prompt"
+        if self.ui_lang == "ru":
+            msg = f"Скопирован {'промпт компиляции' if kind == 'comp' else 'промпт декомпиляции'} ({self.selected_lang}, RU)"
+        else:
+            msg = f"Copied {label} ({self.selected_lang}, EN)"
+        self._log(msg, kind="ok")
 
     def _rebuild_lang_menu(self) -> None:
         self.lang_menu.delete(0, "end")
@@ -606,13 +764,7 @@ class SCLTApp:
             )
 
     def _show_lang_menu(self) -> None:
-        fresh_map = _load_lang_config()
-        if fresh_map:
-            self.lang_map = fresh_map
-            if self.selected_lang not in self.lang_map:
-                self.selected_lang = next(iter(self.lang_map.keys()), "cpp")
-                self.lang_btn.configure(text=self.selected_lang)
-            self._rebuild_lang_menu()
+        self._reload_config()
         x = self.lang_btn.winfo_rootx()
         y = self.lang_btn.winfo_rooty() + self.lang_btn.winfo_height()
         try:
@@ -621,12 +773,19 @@ class SCLTApp:
             self.lang_menu.grab_release()
 
     def _select_lang(self, lang_name: str) -> None:
+        self._reload_config()
         self.selected_lang = lang_name
         self.lang_btn.configure(text=lang_name)
         gen_name = self.lang_map.get(lang_name, "genCpp")
+
+        cur_mode = self._detect_hl_mode(self.editor.get_text())
+        self.highlighter = _create_syntax_highlighter(gen_name, self.editor.text, theme=self._theme)
+        self.highlighter.set_mode(cur_mode)
+        self.highlighter.refresh()
+
         if self._analysis_win is not None and self._analysis_win.winfo_exists():
-            self._analysis_win.set_gen_module(gen_name)
-        self._log(f"Target language: {lang_name} ({gen_name})", kind="info")
+            self._analysis_win.set_context(gen_name, self.ui_lang)
+        self._log(f"Target language: {lang_name} ({gen_name}, {self.ui_lang})", kind="info")
 
     def _apply_theme(self, theme: str) -> None:
         self._theme = theme
@@ -655,18 +814,20 @@ class SCLTApp:
             selectforeground=t["list_select_fg"],
         )
         self.list_scroll.apply_colors(t["sidebar_bg"], t["scroll_thumb"], t["scroll_hover"])
-        self.file_menu.configure(
-            bg=t["sidebar_bg"],
-            fg=t["text_primary"],
-            activebackground=t["list_select_bg"],
-            activeforeground=t["list_select_fg"],
-        )
-        self.lang_menu.configure(
-            bg=t["sidebar_bg"],
-            fg=t["text_primary"],
-            activebackground=t["list_select_bg"],
-            activeforeground=t["list_select_fg"],
-        )
+        for menu in (self.file_menu, self.lang_menu, self.prompt_menu):
+            menu.configure(
+                bg=t["sidebar_bg"],
+                fg=t["text_primary"],
+                activebackground=t["list_select_bg"],
+                activeforeground=t["list_select_fg"],
+                relief="flat",
+                borderwidth=0,
+                activeborderwidth=0,
+            )
+            try:
+                menu.configure(bordercolor=t["sidebar_bg"])
+            except tk.TclError:
+                pass
         self._side_sep.configure(bg=t["border"])
 
         self.console.configure(bg=t["console_bg"])
@@ -731,8 +892,9 @@ class SCLTApp:
     def _copy_console(self) -> None:
         txt = self.console_text.get("1.0", "end-1c").strip()
         if txt:
-            self.clipboard_clear()
-            self.clipboard_append(txt)
+            self.root.clipboard_clear()
+            self.root.clipboard_append(txt)
+            self.root.update_idletasks()
 
     def _update_title(self) -> None:
         if self.current:
@@ -830,10 +992,12 @@ class SCLTApp:
     def _confirm_discard(self) -> bool:
         if not self.editor.is_dirty():
             return True
-        answer = messagebox.askyesnocancel(
-            "SCLT",
-            "Сохранить изменения перед продолжением?",
+        msg = (
+            "Сохранить изменения перед продолжением?"
+            if self.ui_lang == "ru"
+            else "Save changes before continuing?"
         )
+        answer = messagebox.askyesnocancel("SCLT", msg)
         if answer is None:
             return False
         if answer:
@@ -1025,15 +1189,20 @@ class SCLTApp:
 
     def _create_transpiler(self):
         gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+        sclt = _load_lang_subpackage(gen_module, "parser")
         transpiler_cls = getattr(sclt, "SCLTTranspiler")
         try:
-            return transpiler_cls(gen_module=gen_module)
+            return transpiler_cls(gen_module=gen_module, lang=self.ui_lang)
         except TypeError:
-            return transpiler_cls()
+            try:
+                return transpiler_cls(gen_module=gen_module)
+            except TypeError:
+                return transpiler_cls()
 
     def action_check(self) -> None:
         if self._compiling:
             return
+        self._reload_config()
         try:
             transpiler = self._create_transpiler()
             transpiler.transpile(self.editor.get_text())
@@ -1108,6 +1277,7 @@ class SCLTApp:
         if self._compiling:
             return
 
+        self._reload_config()
         source_code = self.editor.get_text()
         self.editor.clear_error()
         self._compiling = True
@@ -1116,13 +1286,23 @@ class SCLTApp:
 
         name = self.current.stem if self.current else "program"
         gen_module = self.lang_map.get(self.selected_lang, "genCpp")
-        result = core.compile_sclt(
-            source_code,
-            name=name,
-            root=self.root,
-            target_path=self.current,
-            gen_module=gen_module,
-        )
+        try:
+            result = core.compile_sclt(
+                source_code,
+                name=name,
+                root=self.root,
+                target_path=self.current,
+                gen_module=gen_module,
+                lang=self.ui_lang,
+            )
+        except TypeError:
+            result = core.compile_sclt(
+                source_code,
+                name=name,
+                root=self.root,
+                target_path=self.current,
+                gen_module=gen_module,
+            )
 
         if not result.ok:
             self._animate_error_and_rollback(source_code, result.error or "Transpilation error", result.error_line)
@@ -1145,6 +1325,7 @@ class SCLTApp:
         if self._compiling:
             return
 
+        self._reload_config()
         source_code = self.editor.get_text()
         self.editor.clear_error()
         self._compiling = True
@@ -1155,10 +1336,18 @@ class SCLTApp:
             gen_module = self.lang_map.get(self.selected_lang, "genCpp")
             scltd = _load_lang_subpackage(gen_module, "decompiler")
             decomp_cls = getattr(scltd, "SCLTDecompiler")
-            decomp = decomp_cls()
+            try:
+                decomp = decomp_cls(lang=self.ui_lang)
+            except TypeError:
+                decomp = decomp_cls()
             dsl_code = decomp.decompile(source_code)
             if not dsl_code.strip():
-                raise SyntaxError("Не удалось восстановить DSL из текущего кода")
+                err_txt = (
+                    "Не удалось восстановить DSL из текущего кода"
+                    if self.ui_lang == "ru"
+                    else "Failed to restore DSL from current code"
+                )
+                raise SyntaxError(err_txt)
         except Exception as exc:
             err_msg = str(exc)
             self._animate_error_and_rollback(source_code, err_msg, _extract_error_line(err_msg))
@@ -1204,13 +1393,19 @@ class SCLTApp:
         scan(0)
 
     def action_Analysis(self) -> None:
+        self._reload_config()
         gen_module = self.lang_map.get(self.selected_lang, "genCpp")
         if self._analysis_win is not None and self._analysis_win.winfo_exists():
-            self._analysis_win.set_gen_module(gen_module)
+            self._analysis_win.set_context(gen_module, self.ui_lang)
             self._analysis_win.lift()
             self._analysis_win.focus_force()
             return
-        self._analysis_win = AnalysisWindow(self.root, theme=self._theme, gen_module=gen_module)
+        self._analysis_win = AnalysisWindow(
+            self.root,
+            theme=self._theme,
+            gen_module=gen_module,
+            ui_lang=self.ui_lang,
+        )
 
     def _on_close(self) -> None:
         if self._confirm_discard():

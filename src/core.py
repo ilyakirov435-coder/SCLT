@@ -1,11 +1,10 @@
 from __future__ import annotations
 
+import importlib
 import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-
-import parser as sclt
 
 
 def get_app_dir() -> Path:
@@ -92,7 +91,7 @@ def copy_to_clipboard(root, text: str) -> bool:
 
 
 def _extract_error_line(err_msg: str) -> int | None:
-    m = re.search(r"[Сс]трок[ае]\s+(\d+)", err_msg)
+    m = re.search(r"(?:[Сс]трок[ае]|[Ll]ine)\s+(\d+)", err_msg)
     if m:
         return int(m.group(1))
     return None
@@ -118,12 +117,33 @@ class DecompileResult:
     prompt_path: Path | None = None
 
 
-def _translate_source(code: str, gen_module: str = "genCpp"):
-    transpiler_cls = getattr(sclt, "SCLTTranspiler")
+def _load_parser_module(gen_module: str):
+    pkg = gen_module.strip()
+    if pkg.endswith(".py"):
+        pkg = pkg[:-3]
+    if not pkg:
+        pkg = "genCpp"
+
+    for mod_path in (f"langs.{pkg}.parser", f"langs.{pkg}"):
+        try:
+            mod = importlib.import_module(mod_path)
+            if hasattr(mod, "SCLTTranspiler"):
+                return mod
+        except ImportError:
+            continue
+    raise ImportError(f"Модуль 'parser' с классом 'SCLTTranspiler' не найден в пакете 'langs.{pkg}'.")
+
+
+def _translate_source(code: str, gen_module: str = "genCpp", lang: str = "eng"):
+    parser_mod = _load_parser_module(gen_module)
+    transpiler_cls = getattr(parser_mod, "SCLTTranspiler")
     try:
-        transpiler = transpiler_cls(gen_module=gen_module)
+        transpiler = transpiler_cls(gen_module=gen_module, lang=lang)
     except TypeError:
-        transpiler = transpiler_cls()
+        try:
+            transpiler = transpiler_cls(gen_module=gen_module)
+        except TypeError:
+            transpiler = transpiler_cls()
     cpp = transpiler.transpile(code)
     tasks_count = getattr(transpiler, "ai_tasks_count", 0)
     tasks = [
@@ -146,9 +166,10 @@ def compile_sclt(
     root=None,
     target_path: Path | None = None,
     gen_module: str = "genCpp",
+    lang: str = "eng",
 ) -> CompileResult:
     try:
-        tr = _translate_source(code, gen_module=gen_module)
+        tr = _translate_source(code, gen_module=gen_module, lang=lang)
     except (SyntaxError, ValueError, ImportError) as exc:
         err_msg = str(exc)
         line_no = getattr(exc, "line", None) or getattr(exc, "lineno", None) or _extract_error_line(err_msg)

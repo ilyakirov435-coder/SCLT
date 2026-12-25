@@ -33,6 +33,13 @@ TOKEN_RE = re.compile(
 )
 
 
+def _normalize_lang(lang: str) -> str:
+    val = (lang or "eng").strip().lower()
+    if val in ("ru", "rus", "russian"):
+        return "ru"
+    return "eng"
+
+
 @dataclass
 class Token:
     kind: str
@@ -267,10 +274,14 @@ def is_subsequence_of_segments(in_segs: List[List[str]], out_tokens: List[Token]
 
 
 class SCLTInspector:
-    def __init__(self, input_code: str, output_code: str):
+    def __init__(self, input_code: str, output_code: str, lang: str = "eng"):
         self.input_code = input_code
         self.output_code = output_code
+        self.lang = _normalize_lang(lang)
         self.issues: List[Issue] = []
+
+    def _msg(self, ru_text: str, eng_text: str) -> str:
+        return ru_text if self.lang == "ru" else eng_text
 
     def add_issue(self, severity: str, category: str, penalty: int, message: str, line: Optional[int] = None) -> None:
         self.issues.append(Issue(severity=severity, category=category, penalty=penalty, message=message, line=line))
@@ -282,17 +293,23 @@ class SCLTInspector:
         for inc in sorted(in_inc - out_inc):
             self.add_issue(
                 "CRITICAL",
-                "Заголовки",
+                self._msg("Заголовки", "Headers"),
                 15,
-                f"Удалён обязательный заголовок из каркаса: #include {inc}",
+                self._msg(
+                    f"Удалён обязательный заголовок из каркаса: #include {inc}",
+                    f"Required skeleton header removed: #include {inc}",
+                ),
             )
 
         for inc in sorted(out_inc - in_inc):
             self.add_issue(
                 "WARNING",
-                "Заголовки",
+                self._msg("Заголовки", "Headers"),
                 5,
-                f"Добавлен сторонний заголовок, отсутствующий в каркасе: #include {inc}",
+                self._msg(
+                    f"Добавлен сторонний заголовок, отсутствующий в каркасе: #include {inc}",
+                    f"Extra header added that is not in the skeleton: #include {inc}",
+                ),
             )
 
     def check_forbidden_constructs(self, out_tokens: List[Token]) -> None:
@@ -300,18 +317,24 @@ class SCLTInspector:
             if tok.value == "goto":
                 self.add_issue(
                     "CRITICAL",
-                    "Безопасность",
+                    self._msg("Безопасность", "Safety"),
                     20,
-                    "Обнаружен оператор goto.",
+                    self._msg(
+                        "Обнаружен оператор goto.",
+                        "Forbidden 'goto' statement detected.",
+                    ),
                     line=tok.line,
                 )
 
             if tok.value in ("malloc", "calloc", "realloc", "free") and idx + 1 < len(out_tokens) and out_tokens[idx + 1].value == "(":
                 self.add_issue(
                     "CRITICAL",
-                    "Память (C-style)",
+                    self._msg("Память (C-style)", "Memory (C-style)"),
                     20,
-                    f"Обнаружен C-style вызов '{tok.value}()' — ручное управление памятью запрещено.",
+                    self._msg(
+                        f"Обнаружен C-style вызов '{tok.value}()' — ручное управление памятью запрещено.",
+                        f"C-style memory call '{tok.value}()' detected — manual C memory management is forbidden.",
+                    ),
                     line=tok.line,
                 )
 
@@ -326,25 +349,34 @@ class SCLTInspector:
             if s_name not in out_structs:
                 self.add_issue(
                     "CRITICAL",
-                    "Структура данных",
+                    self._msg("Структура данных", "Data Structure"),
                     20,
-                    f"Удалена базовая структура '{s_name}' из каркаса.",
+                    self._msg(
+                        f"Удалена базовая структура '{s_name}' из каркаса.",
+                        f"Base struct '{s_name}' from skeleton was removed.",
+                    ),
                 )
             elif out_structs[s_name] != s_body:
                 self.add_issue(
                     "CRITICAL",
-                    "Структура данных",
+                    self._msg("Структура данных", "Data Structure"),
                     15,
-                    f"Изменены поля структуры '{s_name}'.",
+                    self._msg(
+                        f"Изменены поля структуры '{s_name}'.",
+                        f"Fields of struct '{s_name}' were modified.",
+                    ),
                 )
 
         for fn_name, in_fn in in_funcs.items():
             if fn_name not in out_funcs:
                 self.add_issue(
                     "CRITICAL",
-                    "Контракт функций",
+                    self._msg("Контракт функций", "Function Contract"),
                     25,
-                    f"Функция '{fn_name}' из каркаса удалена или переименована.",
+                    self._msg(
+                        f"Функция '{fn_name}' из каркаса удалена или переименована.",
+                        f"Skeleton function '{fn_name}' was removed or renamed.",
+                    ),
                     line=in_fn.start_line,
                 )
                 continue
@@ -353,9 +385,12 @@ class SCLTInspector:
             if in_fn.header_tokens != out_fn.header_tokens:
                 self.add_issue(
                     "CRITICAL",
-                    "Сигнатура функции",
+                    self._msg("Сигнатура функции", "Function Signature"),
                     20,
-                    f"Изменена сигнатура функции '{fn_name}': ожидалось '{' '.join(in_fn.header_tokens)}', получено '{' '.join(out_fn.header_tokens)}'.",
+                    self._msg(
+                        f"Изменена сигнатура функции '{fn_name}': ожидалось '{' '.join(in_fn.header_tokens)}', получено '{' '.join(out_fn.header_tokens)}'.",
+                        f"Signature of function '{fn_name}' changed: expected '{' '.join(in_fn.header_tokens)}', got '{' '.join(out_fn.header_tokens)}'.",
+                    ),
                     line=out_fn.start_line,
                 )
 
@@ -365,9 +400,12 @@ class SCLTInspector:
                 snippet = " ".join(missing_seg[:10])
                 self.add_issue(
                     "CRITICAL",
-                    "Целостность каркаса",
+                    self._msg("Целостность каркаса", "Skeleton Integrity"),
                     20,
-                    f"Внутри '{fn_name}' удалена или изменена исходная конструкция каркаса: '{snippet}'.",
+                    self._msg(
+                        f"Внутри '{fn_name}' удалена или изменена исходная конструкция каркаса: '{snippet}'.",
+                        f"Original skeleton construct removed or modified inside '{fn_name}': '{snippet}'.",
+                    ),
                     line=out_fn.start_line,
                 )
 
@@ -393,9 +431,12 @@ class SCLTInspector:
                     if prev_var not in in_alloc_vars:
                         self.add_issue(
                             "CRITICAL",
-                            "Несанкционированный ALLOC",
+                            self._msg("Несанкционированный ALLOC", "Unauthorized ALLOC"),
                             25,
-                            f"Внутри '{fn_name}' обнаружено новое выделение памяти 'new' (разрешено только через ALLOC в DSL).",
+                            self._msg(
+                                f"Внутри '{fn_name}' обнаружено новое выделение памяти 'new' (разрешено только через ALLOC в DSL).",
+                                f"Unauthorized 'new' allocation detected inside '{fn_name}' (allowed only via ALLOC in DSL).",
+                            ),
                             line=t.line,
                         )
 
@@ -414,17 +455,23 @@ class SCLTInspector:
                         if target_var in in_fn.borrow_params:
                             self.add_issue(
                                 "CRITICAL",
-                                "Нарушение заимствования",
+                                self._msg("Нарушение заимствования", "Borrow Violation"),
                                 30,
-                                f"В '{fn_name}' вызван delete для '{target_var}', но параметр передан БЕЗ права владения (take)!",
+                                self._msg(
+                                    f"В '{fn_name}' вызван delete для '{target_var}', но параметр передан БЕЗ права владения (take)!",
+                                    f"'delete' called on '{target_var}' in '{fn_name}', but parameter was passed WITHOUT ownership (take)!",
+                                ),
                                 line=line_no,
                             )
                         elif target_var not in in_fn.take_params and target_var not in in_alloc_vars:
                             self.add_issue(
                                 "CRITICAL",
-                                "Несанкционированный delete",
+                                self._msg("Несанкционированный delete", "Unauthorized delete"),
                                 20,
-                                f"В '{fn_name}' вызван delete для невладеемого указателя '{target_var}'.",
+                                self._msg(
+                                    f"В '{fn_name}' вызван delete для невладеемого указателя '{target_var}'.",
+                                    f"'delete' called on non-owned pointer '{target_var}' in '{fn_name}'.",
+                                ),
                                 line=line_no,
                             )
                 idx += 1
@@ -434,9 +481,12 @@ class SCLTInspector:
                 if cnt == 0:
                     self.add_issue(
                         "CRITICAL",
-                        "Утечка памяти (take)",
+                        self._msg("Утечка памяти (take)", "Memory Leak (take)"),
                         25,
-                        f"Функция '{fn_name}' приняла владение (take) над '{take_var}', но память не освобождена (отсутствует delete / delete[]).",
+                        self._msg(
+                            f"Функция '{fn_name}' приняла владение (take) над '{take_var}', но память не освобождена (отсутствует delete / delete[]).",
+                            f"Function '{fn_name}' took ownership (take) of '{take_var}', but memory was never freed (missing delete / delete[]).",
+                        ),
                         line=out_fn.start_line,
                     )
                 elif cnt > 1:
@@ -444,7 +494,10 @@ class SCLTInspector:
                         "CRITICAL",
                         "Double-Free",
                         30,
-                        f"В '{fn_name}' переменная '{take_var}' освобождается {cnt} раз(а) — риск Double-Free.",
+                        self._msg(
+                            f"В '{fn_name}' переменная '{take_var}' освобождается {cnt} раз(а) — риск Double-Free.",
+                            f"Variable '{take_var}' is freed {cnt} time(s) in '{fn_name}' — Double-Free risk.",
+                        ),
                         line=out_fn.start_line,
                     )
 
@@ -461,16 +514,22 @@ class SCLTInspector:
         if remaining == len(in_tasks):
             self.add_issue(
                 "WARNING",
-                "Полнота реализации",
+                self._msg("Полнота реализации", "Implementation Completeness"),
                 15,
-                f"Ни одна из {len(in_tasks)} задач [AI_TASK] не была выполнена (код совпадает с шаблоном).",
+                self._msg(
+                    f"Ни одна из {len(in_tasks)} задач [AI_TASK] не была выполнена (код совпадает с шаблоном).",
+                    f"None of the {len(in_tasks)} [AI_TASK] markers were implemented (code still matches skeleton).",
+                ),
             )
         elif remaining > 0:
             self.add_issue(
                 "INFO",
-                "Полнота реализации",
+                self._msg("Полнота реализации", "Implementation Completeness"),
                 5 * remaining,
-                f"Остались невыполненные маркеры [AI_TASK]: {remaining} из {len(in_tasks)}.",
+                self._msg(
+                    f"Остались невыполненные маркеры [AI_TASK]: {remaining} из {len(in_tasks)}.",
+                    f"Unimplemented [AI_TASK] markers remaining: {remaining} of {len(in_tasks)}.",
+                ),
             )
 
     def run_all_checks(self) -> Tuple[int, str]:
@@ -495,31 +554,51 @@ class SCLTInspector:
 
         has_critical = any(iss.severity == "CRITICAL" for iss in self.issues)
         if score >= 85 and not has_critical:
-            level = "ВЫСОКИЙ"
+            level = "ВЫСОКИЙ" if self.lang == "ru" else "HIGH"
         elif score >= 60 and not has_critical:
-            level = "СРЕДНИЙ"
+            level = "СРЕДНИЙ" if self.lang == "ru" else "MEDIUM"
         else:
-            level = "НИЗКИЙ"
+            level = "НИЗКИЙ" if self.lang == "ru" else "LOW"
 
         return score, level
 
 
-def format_report(inspector: SCLTInspector, score: int, level: str, new_funcs: List[str]) -> str:
+def format_report(
+    inspector: SCLTInspector,
+    score: int,
+    level: str,
+    new_funcs: List[str],
+    lang: Optional[str] = None,
+) -> str:
+    eff_lang = _normalize_lang(lang if lang is not None else getattr(inspector, "lang", "eng"))
     lines: List[str] = []
     lines.append("=" * 68)
-    lines.append(f"  ОТЧЁТ АНАЛИЗАТОРА SCLT  |  ДОВЕРИЕ: {score}/100 ({level})")
+    if eff_lang == "ru":
+        lines.append(f"  ОТЧЁТ АНАЛИЗАТОРА SCLT  |  ДОВЕРИЕ: {score}/100 ({level})")
+    else:
+        lines.append(f"  SCLT INSPECTOR REPORT  |  TRUST: {score}/100 ({level})")
     lines.append("=" * 68)
 
     if new_funcs:
-        lines.append(f"  Новые вспомогательные функции ИИ: {', '.join(new_funcs)}")
+        if eff_lang == "ru":
+            lines.append(f"  Новые вспомогательные функции ИИ: {', '.join(new_funcs)}")
+        else:
+            lines.append(f"  New AI helper functions: {', '.join(new_funcs)}")
         lines.append("-" * 68)
 
     if not inspector.issues:
-        lines.append("  [OK] Нарушений контракта, памяти и правил не обнаружено.")
+        if eff_lang == "ru":
+            lines.append("  [OK] Нарушений контракта, памяти и правил не обнаружено.")
+        else:
+            lines.append("  [OK] No contract, memory, or rule violations detected.")
     else:
         for iss in inspector.issues:
-            loc = f" (строка ~{iss.line})" if iss.line else ""
-            lines.append(f"  [{iss.severity}] [{iss.category}]{loc} (-{iss.penalty} баллов):")
+            if eff_lang == "ru":
+                loc = f" (строка ~{iss.line})" if iss.line else ""
+                lines.append(f"  [{iss.severity}] [{iss.category}]{loc} (-{iss.penalty} баллов):")
+            else:
+                loc = f" (line ~{iss.line})" if iss.line else ""
+                lines.append(f"  [{iss.severity}] [{iss.category}]{loc} (-{iss.penalty} pts):")
             lines.append(f"      {iss.message}")
 
     lines.append("=" * 68)
@@ -528,23 +607,25 @@ def format_report(inspector: SCLTInspector, score: int, level: str, new_funcs: L
 
 def main() -> None:
     if len(sys.argv) < 3:
-        print("Использование: python inspector.py <input.cpp> <output.cpp>")
+        print("Usage: python inspector.py <input.cpp> <output.cpp> [eng|ru]")
         sys.exit(1)
+
+    lang = sys.argv[3] if len(sys.argv) > 3 else "eng"
 
     with open(sys.argv[1], "r", encoding="utf-8") as f:
         in_code = f.read()
     with open(sys.argv[2], "r", encoding="utf-8") as f:
         out_code = f.read()
 
-    inspector = SCLTInspector(in_code, out_code)
+    inspector = SCLTInspector(in_code, out_code, lang=lang)
     score, level = inspector.run_all_checks()
 
     in_funcs, _ = parse_declarations(tokenize_cpp(in_code))
     out_funcs, _ = parse_declarations(tokenize_cpp(out_code))
     new_funcs = [fn for fn in out_funcs if fn not in in_funcs]
 
-    print(format_report(inspector, score, level, new_funcs))
-    sys.exit(0 if level != "НИЗКИЙ" else 2)
+    print(format_report(inspector, score, level, new_funcs, lang=lang))
+    sys.exit(0 if level not in ("НИЗКИЙ", "LOW") else 2)
 
 
 if __name__ == "__main__":
