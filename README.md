@@ -175,14 +175,14 @@ LANG: eng
 ```
 
 ---
-<img src="assets/win.svg" width="160" alt="Windows">
+<img src="assets/win.svg" width="300" alt="Windows">
 
 The standalone Windows executable requires no Python installation or external dependencies:
 
 1. [Download **`SCLT.exe`** from the **`str/win-bild`** folder in the repository](https://github.com/ilyakirov435-coder/SCLT/blob/main/src/win-build/SCLT.exe).
 2. Place `SCLT.exe` in any convenient directory (a `total/` workspace folder for your files will be created next to it automatically on first launch).
 3. Run `SCLT.exe`.
-
-<img src="assets/linux.svg" width="160" alt="Linux">
+---
+<img src="assets/linux.svg" width="300" alt="Linux">
 
 Sorry, this will be added in the future. :(
