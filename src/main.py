@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from ide.window import ForgeQLApp
+from ide.window import SCLTApp
 
 
 def main() -> None:
-    app = ForgeQLApp()
+    app = SCLTApp()
     app.run()
 
 

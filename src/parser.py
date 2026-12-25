@@ -1,18 +1,18 @@
+from __future__ import annotations
+
 import copy
+import importlib
 import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Dict, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-PROGRAM_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
-
-
-@dataclass
-class EnvConfig:
-    lang: str = "cpp"
-    allow: List[str] = field(default_factory=list)
-    deny: List[str] = field(default_factory=list)
+PROGRAM_DIR = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, "frozen", False)
+    else Path(__file__).resolve().parent
+)
 
 
 @dataclass
@@ -32,19 +32,19 @@ class ArgStep:
 class AbstractDef:
     kind: str
     raw_name: str
-    cpp_name: str
+    ident_name: str
     params: List[ParamDef]
     steps: List[ArgStep] = field(default_factory=list)
-    body_cpp: List[str] = field(default_factory=list)
+    body: List[str] = field(default_factory=list)
 
 
 @dataclass
 class UserFuncDef:
     raw_name: str
-    cpp_name: str
+    ident_name: str
     params: List[ParamDef]
     has_return: bool
-    body_cpp: List[str]
+    body: List[str]
 
 
 @dataclass
@@ -52,12 +52,12 @@ class MemRecord:
     status: str
     is_array: bool
     line: int
-    cpp_type: str
+    elem_type: str
     moved_to: str = ""
 
 
 class MemoryTracker:
-    def __init__(self):
+    def __init__(self) -> None:
         self.vars: Dict[str, MemRecord] = {}
 
     def clone(self) -> "MemoryTracker":
@@ -65,7 +65,7 @@ class MemoryTracker:
         new_tracker.vars = copy.deepcopy(self.vars)
         return new_tracker
 
-    def alloc(self, name: str, is_array: bool, cpp_type: str, line: int):
+    def alloc(self, name: str, is_array: bool, elem_type: str, line: int) -> None:
         if name in self.vars and self.vars[name].status == "ALIVE":
             raise SyntaxError(
                 f"Строка {line}: Переменная '{name}' уже выделена (утечка памяти при перезаписи)."
@@ -74,10 +74,10 @@ class MemoryTracker:
             status="ALIVE",
             is_array=is_array,
             line=line,
-            cpp_type=cpp_type,
+            elem_type=elem_type,
         )
 
-    def check_readable(self, name: str, line: int):
+    def check_readable(self, name: str, line: int) -> None:
         if name not in self.vars:
             return
         rec = self.vars[name]
@@ -90,7 +90,7 @@ class MemoryTracker:
                 f"Строка {line}: Обращение к переменной '{name}', права на которую уже переданы в '{rec.moved_to}' (Use-After-Move)."
             )
 
-    def move_to(self, name: str, target_fn: str, line: int):
+    def move_to(self, name: str, target_fn: str, line: int) -> None:
         if name not in self.vars:
             raise SyntaxError(
                 f"Строка {line}: Передача владения '{name}' в '{target_fn}', но память под '{name}' не была выделена через ALLOC."
@@ -124,7 +124,7 @@ class MemoryTracker:
         rec.status = "FREED"
         return rec.is_array
 
-    def verify_all_freed(self, scope_label: str = "программы"):
+    def verify_all_freed(self, scope_label: str = "программы") -> None:
         leaks = [
             f"'{k}' (выделена на строке {v.line})"
             for k, v in self.vars.items()
@@ -210,83 +210,55 @@ def strip_inline_comment(line: str) -> str:
     return line
 
 
-BUILTIN_FUNCS: Dict[str, Tuple[str, str, str]] = {
-    "pow": ("std::pow", "<cmath>", "double"),
-    "sqrt": ("std::sqrt", "<cmath>", "double"),
-    "cbrt": ("std::cbrt", "<cmath>", "double"),
-    "hypot": ("std::hypot", "<cmath>", "double"),
-    "exp": ("std::exp", "<cmath>", "double"),
-    "exp2": ("std::exp2", "<cmath>", "double"),
-    "log": ("std::log", "<cmath>", "double"),
-    "log10": ("std::log10", "<cmath>", "double"),
-    "log2": ("std::log2", "<cmath>", "double"),
-    "abs": ("std::abs", "<cmath>", "double"),
-    "fmod": ("std::fmod", "<cmath>", "double"),
-    "ceil": ("std::ceil", "<cmath>", "double"),
-    "floor": ("std::floor", "<cmath>", "double"),
-    "round": ("std::round", "<cmath>", "double"),
-    "trunc": ("std::trunc", "<cmath>", "double"),
-    "fma": ("std::fma", "<cmath>", "double"),
-    "gcd": ("std::gcd", "<numeric>", "int"),
-    "lcm": ("std::lcm", "<numeric>", "int"),
-    "clamp": ("std::clamp", "<algorithm>", "auto"),
-}
+def load_generator(gen_module_name: str = "genCpp") -> Any:
+    clean_pkg = gen_module_name.strip()
+    if clean_pkg.endswith(".py"):
+        clean_pkg = clean_pkg[:-3]
+
+    candidates = [
+        f"langs.{clean_pkg}.{clean_pkg}",
+        f"langs.{clean_pkg}.generator",
+        f"langs.{clean_pkg}",
+    ]
+    last_err: Optional[Exception] = None
+    for mod_path in candidates:
+        try:
+            module = importlib.import_module(mod_path)
+        except ModuleNotFoundError as exc:
+            last_err = exc
+            continue
+        if hasattr(module, "create_generator"):
+            return module.create_generator()
+        for attr_name in dir(module):
+            obj = getattr(module, attr_name)
+            if isinstance(obj, type) and attr_name.endswith("Generator"):
+                return obj()
+
+    if last_err is not None:
+        raise ImportError(f"Не найден генератор в пакете 'langs.{clean_pkg}': {last_err}") from last_err
+    raise ImportError(f"Пакет 'langs.{clean_pkg}' не содержит генератор кода.")
 
 
-class ForgeQLTranspiler:
-    def __init__(self, extension_dir: Optional[Path] = None):
+class SCLTTranspiler:
+    def __init__(
+        self,
+        extension_dir: Optional[Path] = None,
+        generator: Optional[Any] = None,
+        gen_module: str = "genCpp",
+    ) -> None:
         self.extension_dir: Path = extension_dir if extension_dir else (PROGRAM_DIR / "extension")
-        self.env = EnvConfig()
+        self.gen_module: str = gen_module
+        self.generator: Any = generator if generator is not None else load_generator(gen_module)
         self.abstracts: Dict[str, AbstractDef] = {}
         self.user_funcs: Dict[str, UserFuncDef] = {}
         self.ai_tasks_count: int = 0
         self.declared_vars: Dict[str, str] = {}
-        self.needs_vec2: bool = False
-        self.needs_input_helper: bool = False
-        self.auto_includes: Set[str] = set()
-        self.custom_includes: List[str] = []
         self.imported_modules: Set[str] = set()
         self.extension_blocks: List[str] = []
         self.mem_tracker: MemoryTracker = MemoryTracker()
         self._has_return_in_scope: bool = False
 
-    def parse_env(self, lines: List[str], start_idx: int) -> int:
-        env_lines = []
-        idx = start_idx + 1
-        while idx < len(lines):
-            raw = lines[idx]
-            stripped = strip_inline_comment(raw).strip()
-            if not stripped:
-                idx += 1
-                break
-            if raw.startswith((" ", "\t")):
-                env_lines.append(stripped)
-                idx += 1
-            else:
-                break
-
-        blob = " ".join(env_lines)
-        lang_m = re.search(r"LANG\(([^)]+)\)", blob)
-        if lang_m:
-            self.env.lang = lang_m.group(1).strip()
-
-        allow_m = re.search(r"ALLOW\(([^)]+)\)", blob)
-        if allow_m:
-            for x in allow_m.group(1).split(","):
-                item = x.strip()
-                if item and item not in self.env.allow:
-                    self.env.allow.append(item)
-
-        deny_m = re.search(r"DENY\(([^)]+)\)", blob)
-        if deny_m:
-            for x in deny_m.group(1).split(","):
-                item = x.strip()
-                if item and item not in self.env.deny:
-                    self.env.deny.append(item)
-
-        return idx
-
-    def parse_import(self, line: str, line_num: int):
+    def parse_import(self, line: str, line_num: int) -> None:
         m = re.match(r"^import\s+(.+?)\s*;?$", line)
         if not m:
             raise SyntaxError(f"Некорректный синтаксис import на строке {line_num}: {line}")
@@ -296,40 +268,24 @@ class ForgeQLTranspiler:
             return
         self.imported_modules.add(target)
 
-        base_name = target
-        for ext in (".cpp", ".fql", ".iql"):
-            if target.endswith(ext):
-                base_name = target[: -len(ext)]
-                break
-
+        base_name = target[:-4] if target.endswith(".cpp") else target
         cpp_ext_path = self.extension_dir / f"{base_name}.cpp"
-        fql_path = self.extension_dir / f"{base_name}.fql"
-        iql_path = self.extension_dir / f"{base_name}.iql"
         hpp_path = self.extension_dir / f"{base_name}.hpp"
         h_path = self.extension_dir / f"{base_name}.h"
 
-        script_path = (
-            cpp_ext_path
-            if cpp_ext_path.exists()
-            else (fql_path if fql_path.exists() else (iql_path if iql_path.exists() else None))
-        )
-
-        if script_path is not None:
-            ext_src = script_path.read_text(encoding="utf-8")
-            sub = ForgeQLTranspiler(extension_dir=self.extension_dir)
+        if cpp_ext_path.exists():
+            ext_src = cpp_ext_path.read_text(encoding="utf-8")
+            sub = SCLTTranspiler(
+                extension_dir=self.extension_dir,
+                generator=load_generator(self.gen_module),
+                gen_module=self.gen_module,
+            )
             sub.imported_modules = self.imported_modules
             sub_lines = ext_src.splitlines()
             sub_body, _ = sub.parse_statements(sub_lines, 0, 0, "", in_call_ac=False)
-            sub.mem_tracker.verify_all_freed(f"модуля '{script_path.name}'")
+            sub.mem_tracker.verify_all_freed(f"модуля '{cpp_ext_path.name}'")
 
-            self.auto_includes.update(sub.auto_includes)
-            for inc in sub.custom_includes:
-                if inc not in self.custom_includes:
-                    self.custom_includes.append(inc)
-            if sub.needs_vec2:
-                self.needs_vec2 = True
-            if sub.needs_input_helper:
-                self.needs_input_helper = True
+            self.generator.merge_from(sub.generator)
             self.abstracts.update(sub.abstracts)
             self.user_funcs.update(sub.user_funcs)
             self.ai_tasks_count += sub.ai_tasks_count
@@ -337,22 +293,16 @@ class ForgeQLTranspiler:
                 self.extension_blocks.extend(sub_body)
                 self.extension_blocks.append("")
         elif hpp_path.exists():
-            inc_str = f'#include "{hpp_path.as_posix()}"'
-            if inc_str not in self.custom_includes:
-                self.custom_includes.append(inc_str)
+            self.generator.add_custom_include(hpp_path.as_posix(), system=False)
         elif h_path.exists():
-            inc_str = f'#include "{h_path.as_posix()}"'
-            if inc_str not in self.custom_includes:
-                self.custom_includes.append(inc_str)
+            self.generator.add_custom_include(h_path.as_posix(), system=False)
         else:
             clean_mod = sanitize_ident(base_name)
-            inc_str = f"#include <{clean_mod}>"
-            if inc_str not in self.custom_includes:
-                self.custom_includes.append(inc_str)
+            self.generator.add_custom_include(clean_mod, system=True)
 
     def _split_top_level_args(self, args_str: str) -> List[str]:
-        parts = []
-        current = []
+        parts: List[str] = []
+        current: List[str] = []
         depth = 0
         in_str = False
         str_char = ""
@@ -406,7 +356,7 @@ class ForgeQLTranspiler:
             raise SyntaxError(f"Некорректный заголовок функции def на строке {line_num}: {header}")
 
         raw_name = m.group(1)
-        cpp_name = sanitize_ident(raw_name)
+        ident_name = sanitize_ident(raw_name)
         params = self._parse_param_list(m.group(2), line_num)
         base_indent = self._get_indent(lines[start_idx])
 
@@ -436,10 +386,10 @@ class ForgeQLTranspiler:
 
         self.user_funcs[raw_name] = UserFuncDef(
             raw_name=raw_name,
-            cpp_name=cpp_name,
+            ident_name=ident_name,
             params=params,
             has_return=has_return,
-            body_cpp=body_lines,
+            body=body_lines,
         )
         return next_idx
 
@@ -452,7 +402,7 @@ class ForgeQLTranspiler:
 
         kind = m.group(1)
         raw_name = m.group(2)
-        cpp_name = sanitize_ident(raw_name)
+        ident_name = sanitize_ident(raw_name)
         params = self._parse_param_list(m.group(3), line_num)
         base_indent = self._get_indent(lines[start_idx])
 
@@ -489,7 +439,7 @@ class ForgeQLTranspiler:
             self.abstracts[raw_name] = AbstractDef(
                 kind=kind,
                 raw_name=raw_name,
-                cpp_name=cpp_name,
+                ident_name=ident_name,
                 params=params,
                 steps=steps,
             )
@@ -521,13 +471,13 @@ class ForgeQLTranspiler:
         self.abstracts[raw_name] = AbstractDef(
             kind=kind,
             raw_name=raw_name,
-            cpp_name=cpp_name,
+            ident_name=ident_name,
             params=params,
-            body_cpp=body_lines,
+            body=body_lines,
         )
         return next_idx
 
-    def _check_expr_memory(self, expr: str, line_num: int):
+    def _check_expr_memory(self, expr: str, line_num: int) -> None:
         cleaned = re.sub(r"""(?:"[^"]*"|'[^']*')""", "", expr)
         for ident_m in re.finditer(r"\b([A-Za-z_][A-Za-z0-9_-]*)\b", cleaned):
             ident = sanitize_ident(ident_m.group(1))
@@ -538,68 +488,52 @@ class ForgeQLTranspiler:
         if line_num > 0:
             self._check_expr_memory(expr, line_num)
 
+        vec2_m = re.match(r"^Vec2\s*\{(.*)\}$", expr)
+        if vec2_m:
+            args_list = self._split_top_level_args(vec2_m.group(1))
+            if len(args_list) != 2:
+                raise SyntaxError(
+                    f"Строка {line_num}: Vec2 требует ровно 2 аргумента (получено {len(args_list)})."
+                )
+            formatted_args = [self.format_expr(a, line_num)[0] for a in args_list]
+            return self.generator.format_vec2(formatted_args)
+
+        vec3_m = re.match(r"^Vec3\s*\{(.*)\}$", expr)
+        if vec3_m:
+            args_list = self._split_top_level_args(vec3_m.group(1))
+            if len(args_list) not in (2, 3):
+                raise SyntaxError(
+                    f"Строка {line_num}: Vec3 требует 2 или 3 аргумента (получено {len(args_list)})."
+                )
+            formatted_args = [self.format_expr(a, line_num)[0] for a in args_list]
+            return self.generator.format_vec3(formatted_args)
+
         func_m = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*\((.*)\)$", expr)
         if func_m:
             raw_fn = func_m.group(1)
             args_str = func_m.group(2).strip()
             args_list = self._split_top_level_args(args_str) if args_str else []
             formatted_args = [self.format_expr(a, line_num)[0] for a in args_list]
-
-            if raw_fn == "input":
-                self.auto_includes.add("<iostream>")
-                self.auto_includes.add("<string>")
-                self.needs_input_helper = True
-                return f"forgeql_input({', '.join(formatted_args)})", "std::string"
-
-            if raw_fn in BUILTIN_FUNCS:
-                cpp_fn, header, ret_type = BUILTIN_FUNCS[raw_fn]
-                self.auto_includes.add(header)
-                return f"{cpp_fn}({', '.join(formatted_args)})", ret_type
-
-            cpp_fn = sanitize_ident(raw_fn)
-            return f"{cpp_fn}({', '.join(formatted_args)})", "auto"
-
-        tuple_m = re.match(r"^\(([^,]+),\s*([^)]+)\)$", expr)
-        if tuple_m:
-            self.needs_vec2 = True
-            x_cpp, _ = self.format_expr(tuple_m.group(1), line_num)
-            y_cpp, _ = self.format_expr(tuple_m.group(2), line_num)
-            return f"Vec2{{static_cast<double>({x_cpp}), static_cast<double>({y_cpp})}}", "Vec2"
+            return self.generator.format_call(raw_fn, sanitize_ident(raw_fn), formatted_args)
 
         if (expr.startswith('"') and expr.endswith('"')) or (expr.startswith("'") and expr.endswith("'")):
             inner = expr[1:-1]
-            return f'"{inner}"', "std::string"
+            return self.generator.format_string(inner)
 
         if expr in ("true", "false"):
-            return expr, "bool"
+            return self.generator.format_bool(expr)
 
         neg_m = re.match(r"^-(\d+(?:\.\d+)?)$", expr)
         if neg_m:
-            num = neg_m.group(1)
-            t = "double" if "." in num else "int"
-            return f"-({num})", t
+            return self.generator.format_negative_number(neg_m.group(1))
 
         if re.match(r"^\d+$", expr):
-            return expr, "int"
+            return self.generator.format_int(expr)
         if re.match(r"^\d+\.\d+$", expr):
-            return expr, "double"
+            return self.generator.format_float(expr)
 
         if any(op in expr for op in ("+", "-", "*", "/", "%")):
-            def replace_builtin(m_call):
-                fn_name = m_call.group(1)
-                if fn_name == "input":
-                    self.auto_includes.add("<iostream>")
-                    self.auto_includes.add("<string>")
-                    self.needs_input_helper = True
-                    return "forgeql_input("
-                if fn_name in BUILTIN_FUNCS:
-                    cpp_fn, header, _ = BUILTIN_FUNCS[fn_name]
-                    self.auto_includes.add(header)
-                    return f"{cpp_fn}("
-                return f"{sanitize_ident(fn_name)}("
-
-            transformed = re.sub(r"\b([A-Za-z_][A-Za-z0-9_-]*)\s*\(", replace_builtin, expr)
-            return transformed, "auto"
+            return self.generator.format_binary_expr(expr, sanitize_ident)
 
         ident = sanitize_ident(expr)
         if ident in self.declared_vars:
@@ -619,14 +553,14 @@ class ForgeQLTranspiler:
             val = cmp_m.group(3)
             if var_name not in self.declared_vars:
                 undeclared_flags.append(var_name)
-                self.declared_vars[var_name] = "bool"
+                self.declared_vars[var_name] = self.generator.bool_type()
             return f"({var_name} {op} {val})", undeclared_flags
 
         if re.match(r"^[A-Za-z_][A-Za-z0-9_-]*$", cond) and cond not in ("true", "false"):
             var_name = sanitize_ident(cond)
             if var_name not in self.declared_vars:
                 undeclared_flags.append(var_name)
-                self.declared_vars[var_name] = "bool"
+                self.declared_vars[var_name] = self.generator.bool_type()
             return f"({var_name})", undeclared_flags
 
         return f"({cond})", undeclared_flags
@@ -635,7 +569,7 @@ class ForgeQLTranspiler:
         expanded = line.replace("\t", "    ")
         return len(expanded) - len(expanded.lstrip(" "))
 
-    def _apply_call_ownership(self, raw_name: str, args_raw_list: List[str], line_num: int):
+    def _apply_call_ownership(self, raw_name: str, args_raw_list: List[str], line_num: int) -> None:
         params: Optional[List[ParamDef]] = None
         if raw_name in self.abstracts:
             params = self.abstracts[raw_name].params
@@ -664,7 +598,7 @@ class ForgeQLTranspiler:
         lines: List[str],
         start_idx: int,
         base_indent: int,
-        cpp_indent: str,
+        target_indent: str,
         in_call_ac: bool = False,
         allow_arg_step: bool = False,
         allow_return: bool = False,
@@ -694,28 +628,6 @@ class ForgeQLTranspiler:
                 idx += 1
                 continue
 
-            if stripped.startswith("@ENV:"):
-                idx = self.parse_env(lines, idx)
-                continue
-
-            allow_top_m = re.match(r"^ALLOW\(([^)]*)\)\s*;?$", stripped)
-            if allow_top_m:
-                for x in allow_top_m.group(1).split(","):
-                    item = x.strip()
-                    if item and item not in self.env.allow:
-                        self.env.allow.append(item)
-                idx += 1
-                continue
-
-            deny_top_m = re.match(r"^DENY\(([^)]*)\)\s*;?$", stripped)
-            if deny_top_m:
-                for x in deny_top_m.group(1).split(","):
-                    item = x.strip()
-                    if item and item not in self.env.deny:
-                        self.env.deny.append(item)
-                idx += 1
-                continue
-
             if allow_arg_step:
                 step_m = re.match(
                     r'^"([^"]+)"\s*=\s*arg\(\s*"([^"]*)"\s*,\s*([A-Za-z0-9_-]+)\s*\)\s*;?$',
@@ -723,10 +635,14 @@ class ForgeQLTranspiler:
                 )
                 if step_m:
                     self.ai_tasks_count += 1
-                    key = step_m.group(1)
-                    desc = step_m.group(2)
-                    var_name = sanitize_ident(step_m.group(3))
-                    out.append(f"{cpp_indent}// [AI_TASK: [{key}] {desc} <{var_name}>]")
+                    out.append(
+                        self.generator.emit_ai_step(
+                            target_indent,
+                            step_m.group(1),
+                            step_m.group(2),
+                            sanitize_ident(step_m.group(3)),
+                        )
+                    )
                     idx += 1
                     continue
 
@@ -737,10 +653,10 @@ class ForgeQLTranspiler:
                 self._has_return_in_scope = True
                 expr_raw = ret_m.group(1)
                 if expr_raw:
-                    expr_cpp, _ = self.format_expr(expr_raw, line_num)
-                    out.append(f"{cpp_indent}return {expr_cpp};")
+                    expr_code, _ = self.format_expr(expr_raw, line_num)
+                    out.append(self.generator.emit_return(target_indent, expr_code))
                 else:
-                    out.append(f"{cpp_indent}return;")
+                    out.append(self.generator.emit_return(target_indent, None))
                 idx += 1
                 continue
 
@@ -770,19 +686,25 @@ class ForgeQLTranspiler:
                 obj_m = re.match(r"^([A-Za-z_][A-Za-z0-9_:<>*]*)\s*\((.*)\)$", rhs)
 
                 if arr_m:
-                    cpp_type = arr_m.group(1).strip()
-                    size_cpp, _ = self.format_expr(arr_m.group(2), line_num)
-                    self.mem_tracker.alloc(var_name, is_array=True, cpp_type=cpp_type, line=line_num)
-                    self.declared_vars[var_name] = f"{cpp_type}*"
-                    out.append(f"{cpp_indent}{cpp_type}* {var_name} = new {cpp_type}[{size_cpp}];")
+                    elem_type = arr_m.group(1).strip()
+                    size_code, _ = self.format_expr(arr_m.group(2), line_num)
+                    self.mem_tracker.alloc(var_name, is_array=True, elem_type=elem_type, line=line_num)
+                    line_code, ptr_type = self.generator.emit_alloc_array(
+                        target_indent, var_name, elem_type, size_code
+                    )
+                    self.declared_vars[var_name] = ptr_type
+                    out.append(line_code)
                 elif obj_m:
-                    cpp_type = obj_m.group(1).strip()
+                    elem_type = obj_m.group(1).strip()
                     args_str = obj_m.group(2).strip()
                     args_list = self._split_top_level_args(args_str) if args_str else []
                     formatted_args = [self.format_expr(a, line_num)[0] for a in args_list]
-                    self.mem_tracker.alloc(var_name, is_array=False, cpp_type=cpp_type, line=line_num)
-                    self.declared_vars[var_name] = f"{cpp_type}*"
-                    out.append(f"{cpp_indent}{cpp_type}* {var_name} = new {cpp_type}({', '.join(formatted_args)});")
+                    self.mem_tracker.alloc(var_name, is_array=False, elem_type=elem_type, line=line_num)
+                    line_code, ptr_type = self.generator.emit_alloc_obj(
+                        target_indent, var_name, elem_type, formatted_args
+                    )
+                    self.declared_vars[var_name] = ptr_type
+                    out.append(line_code)
                 else:
                     raise SyntaxError(
                         f"Некорректный синтаксис ALLOC на строке {line_num}: ожидается Type(args) или Type[size]"
@@ -794,11 +716,7 @@ class ForgeQLTranspiler:
             if free_m:
                 var_name = sanitize_ident(free_m.group(1))
                 is_array = self.mem_tracker.free(var_name, line_num)
-                if is_array:
-                    out.append(f"{cpp_indent}delete[] {var_name};")
-                else:
-                    out.append(f"{cpp_indent}delete {var_name};")
-                out.append(f"{cpp_indent}{var_name} = nullptr;")
+                out.extend(self.generator.emit_free(target_indent, var_name, is_array))
                 idx += 1
                 continue
 
@@ -806,23 +724,23 @@ class ForgeQLTranspiler:
             if call_ac_m:
                 raw_name = call_ac_m.group(1)
                 args_raw = call_ac_m.group(2)
-                cpp_name = sanitize_ident(raw_name)
+                ident_name = sanitize_ident(raw_name)
                 args_list = self._split_top_level_args(args_raw)
                 self._apply_call_ownership(raw_name, args_list, line_num)
                 formatted_args = [self.format_expr(a, line_num)[0] for a in args_list]
 
-                out.append(f"{cpp_indent}if ({cpp_name}({', '.join(formatted_args)})) {{")
+                out.append(self.generator.emit_call_ac_open(target_indent, ident_name, formatted_args))
                 body_lines, next_idx = self.parse_statements(
                     lines,
                     idx + 1,
                     cur_indent + 1,
-                    cpp_indent + "    ",
+                    target_indent + "    ",
                     in_call_ac=True,
                     allow_arg_step=allow_arg_step,
                     allow_return=allow_return,
                 )
                 out.extend(body_lines)
-                out.append(f"{cpp_indent}}}")
+                out.append(self.generator.emit_block_close(target_indent))
                 idx = next_idx
                 continue
 
@@ -830,76 +748,73 @@ class ForgeQLTranspiler:
             if call_af_m:
                 raw_name = call_af_m.group(1)
                 args_raw = call_af_m.group(2)
-                cpp_name = sanitize_ident(raw_name)
+                ident_name = sanitize_ident(raw_name)
                 args_list = self._split_top_level_args(args_raw)
                 self._apply_call_ownership(raw_name, args_list, line_num)
                 formatted_args = [self.format_expr(a, line_num)[0] for a in args_list]
-                out.append(f"{cpp_indent}{cpp_name}({', '.join(formatted_args)});")
+                out.append(self.generator.emit_call_af(target_indent, ident_name, formatted_args))
                 idx += 1
                 continue
 
             print_m = re.match(r"^print\s*\((.*)\)\s*;?$", stripped)
             if print_m:
-                self.auto_includes.add("<iostream>")
                 args_raw = print_m.group(1).strip()
                 if not args_raw:
-                    out.append(f"{cpp_indent}std::cout << std::endl;")
+                    out.append(self.generator.emit_print(target_indent, []))
                 else:
                     args_list = self._split_top_level_args(args_raw)
                     formatted_parts = [self.format_expr(a, line_num)[0] for a in args_list]
-                    out.append(f"{cpp_indent}std::cout << {' << '.join(formatted_parts)} << std::endl;")
+                    out.append(self.generator.emit_print(target_indent, formatted_parts))
                 idx += 1
                 continue
 
             input_m = re.match(r"^input\s*\((.*)\)\s*;?$", stripped)
             if input_m:
-                self.auto_includes.add("<iostream>")
                 args_raw = input_m.group(1).strip()
                 if not args_raw:
-                    out.append(f"{cpp_indent}std::cin.get();")
+                    out.extend(self.generator.emit_input_empty(target_indent))
                 else:
                     args_list = self._split_top_level_args(args_raw)
                     for arg in args_list:
-                        if (arg.startswith('"') and arg.endswith('"')) or (arg.startswith("'") and arg.endswith("'")):
-                            self.auto_includes.add("<string>")
-                            self.needs_input_helper = True
-                            prompt_cpp, _ = self.format_expr(arg, line_num)
-                            out.append(f"{cpp_indent}forgeql_input({prompt_cpp});")
+                        if (arg.startswith('"') and arg.endswith('"')) or (
+                            arg.startswith("'") and arg.endswith("'")
+                        ):
+                            prompt_code, _ = self.format_expr(arg, line_num)
+                            out.extend(self.generator.emit_input_prompt(target_indent, prompt_code))
                         else:
                             var_name = sanitize_ident(arg)
                             self.mem_tracker.check_readable(var_name, line_num)
-                            if var_name not in self.declared_vars:
-                                self.auto_includes.add("<string>")
-                                self.declared_vars[var_name] = "std::string"
-                                out.append(f"{cpp_indent}std::string {var_name};")
-                            out.append(f"{cpp_indent}std::cin >> {var_name};")
+                            is_new = var_name not in self.declared_vars
+                            lines_emitted, str_type = self.generator.emit_input_var(
+                                target_indent, var_name, is_new
+                            )
+                            if is_new:
+                                self.declared_vars[var_name] = str_type
+                            out.extend(lines_emitted)
                 idx += 1
                 continue
 
             while_m = re.match(r"^while\s+(.+)\s*:$", stripped)
             if while_m:
-                cond_cpp, undeclared = self.format_condition(while_m.group(1), line_num)
+                cond_code, undeclared = self.format_condition(while_m.group(1), line_num)
                 if in_call_ac:
                     for flag in undeclared:
                         self.ai_tasks_count += 1
-                        out.append(
-                            f"{cpp_indent}// [AI_TASK: контекстный флаг '{flag}' в блоке CALL AC - свяжи с состоянием]"
-                        )
-                        out.append(f"{cpp_indent}bool {flag} = false;")
+                        out.extend(self.generator.emit_context_flag(target_indent, flag))
 
                 before_loop = self.mem_tracker.clone()
-                out.append(f"{cpp_indent}while {cond_cpp} {{")
+                out.append(self.generator.emit_while_open(target_indent, cond_code))
                 body_lines, next_idx = self.parse_statements(
                     lines,
                     idx + 1,
                     cur_indent + 1,
-                    cpp_indent + "    ",
+                    target_indent + "    ",
                     in_call_ac=in_call_ac,
                     allow_arg_step=allow_arg_step,
                     allow_return=allow_return,
                 )
                 out.extend(body_lines)
-                out.append(f"{cpp_indent}}}")
+                out.append(self.generator.emit_block_close(target_indent))
                 self.mem_tracker = MemoryTracker.verify_loop_invariance(
                     before_loop, self.mem_tracker, line_num
                 )
@@ -930,29 +845,24 @@ class ForgeQLTranspiler:
                         formatted_r_args[2],
                     )
 
-                if r_step is None:
-                    for_header = f"for (int {loop_var} = {r_start}; {loop_var} < {r_stop}; ++{loop_var})"
-                elif r_step.startswith("-"):
-                    for_header = f"for (int {loop_var} = {r_start}; {loop_var} > {r_stop}; {loop_var} += {r_step})"
-                else:
-                    for_header = f"for (int {loop_var} = {r_start}; {loop_var} < {r_stop}; {loop_var} += {r_step})"
-
                 prev_var_type = self.declared_vars.get(loop_var)
-                self.declared_vars[loop_var] = "int"
+                self.declared_vars[loop_var] = self.generator.int_type()
 
                 before_loop = self.mem_tracker.clone()
-                out.append(f"{cpp_indent}{for_header} {{")
+                out.append(
+                    self.generator.emit_for_range_open(target_indent, loop_var, r_start, r_stop, r_step)
+                )
                 body_lines, next_idx = self.parse_statements(
                     lines,
                     idx + 1,
                     cur_indent + 1,
-                    cpp_indent + "    ",
+                    target_indent + "    ",
                     in_call_ac=in_call_ac,
                     allow_arg_step=allow_arg_step,
                     allow_return=allow_return,
                 )
                 out.extend(body_lines)
-                out.append(f"{cpp_indent}}}")
+                out.append(self.generator.emit_block_close(target_indent))
 
                 if prev_var_type is None:
                     self.declared_vars.pop(loop_var, None)
@@ -967,50 +877,50 @@ class ForgeQLTranspiler:
 
             if_m = re.match(r"^if\s+(.+)\s*:$", stripped)
             if if_m:
-                cond_cpp, undeclared = self.format_condition(if_m.group(1), line_num)
+                cond_code, undeclared = self.format_condition(if_m.group(1), line_num)
                 if in_call_ac:
                     for flag in undeclared:
                         self.ai_tasks_count += 1
-                        out.append(
-                            f"{cpp_indent}// [AI_TASK: контекстный флаг '{flag}' в блоке CALL AC - свяжи с состоянием]"
-                        )
-                        out.append(f"{cpp_indent}bool {flag} = false;")
+                        out.extend(self.generator.emit_context_flag(target_indent, flag))
 
                 base_tracker = self.mem_tracker
                 if_tracker = base_tracker.clone()
                 else_tracker = base_tracker.clone()
 
                 self.mem_tracker = if_tracker
-                out.append(f"{cpp_indent}if {cond_cpp} {{")
+                out.append(self.generator.emit_if_open(target_indent, cond_code))
                 body_lines, next_idx = self.parse_statements(
                     lines,
                     idx + 1,
                     cur_indent + 1,
-                    cpp_indent + "    ",
+                    target_indent + "    ",
                     in_call_ac=in_call_ac,
                     allow_arg_step=allow_arg_step,
                     allow_return=allow_return,
                 )
                 out.extend(body_lines)
-                out.append(f"{cpp_indent}}}")
+                out.append(self.generator.emit_block_close(target_indent))
                 idx = next_idx
 
                 if idx < len(lines):
                     next_raw = lines[idx]
-                    if strip_inline_comment(next_raw).strip() == "else:" and self._get_indent(next_raw) == cur_indent:
+                    if (
+                        strip_inline_comment(next_raw).strip() == "else:"
+                        and self._get_indent(next_raw) == cur_indent
+                    ):
                         self.mem_tracker = else_tracker
-                        out.append(f"{cpp_indent}else {{")
+                        out.append(self.generator.emit_else_open(target_indent))
                         else_lines, after_else_idx = self.parse_statements(
                             lines,
                             idx + 1,
                             cur_indent + 1,
-                            cpp_indent + "    ",
+                            target_indent + "    ",
                             in_call_ac=in_call_ac,
                             allow_arg_step=allow_arg_step,
                             allow_return=allow_return,
                         )
                         out.extend(else_lines)
-                        out.append(f"{cpp_indent}}}")
+                        out.append(self.generator.emit_block_close(target_indent))
                         idx = after_else_idx
 
                 self.mem_tracker = MemoryTracker.merge_branches(if_tracker, else_tracker, line_num)
@@ -1026,8 +936,8 @@ class ForgeQLTranspiler:
                         f"Строка {line_num}: Переменная '{var_name}' не объявлена до операции '{op}'."
                     )
                 self.mem_tracker.check_readable(var_name, line_num)
-                rhs_cpp, _ = self.format_expr(rhs_raw, line_num)
-                out.append(f"{cpp_indent}{var_name} {op} {rhs_cpp};")
+                rhs_code, _ = self.format_expr(rhs_raw, line_num)
+                out.append(self.generator.emit_aug_assign(target_indent, var_name, op, rhs_code))
                 idx += 1
                 continue
 
@@ -1035,13 +945,15 @@ class ForgeQLTranspiler:
             if assign_m:
                 var_name = sanitize_ident(assign_m.group(1))
                 rhs_raw = assign_m.group(2)
-                rhs_cpp, inferred_type = self.format_expr(rhs_raw, line_num)
+                rhs_code, inferred_type = self.format_expr(rhs_raw, line_num)
 
                 if var_name in self.declared_vars:
-                    out.append(f"{cpp_indent}{var_name} = {rhs_cpp};")
+                    out.append(self.generator.emit_assign(target_indent, var_name, rhs_code))
                 else:
                     self.declared_vars[var_name] = inferred_type
-                    out.append(f"{cpp_indent}{inferred_type} {var_name} = {rhs_cpp};")
+                    out.append(
+                        self.generator.emit_var_decl(target_indent, inferred_type, var_name, rhs_code)
+                    )
                 idx += 1
                 continue
 
@@ -1051,8 +963,8 @@ class ForgeQLTranspiler:
                 args_raw = standalone_call_m.group(2).strip()
                 args_list = self._split_top_level_args(args_raw) if args_raw else []
                 self._apply_call_ownership(raw_fn, args_list, line_num)
-                expr_cpp, _ = self.format_expr(stripped.rstrip(";"), line_num)
-                out.append(f"{cpp_indent}{expr_cpp};")
+                expr_code, _ = self.format_expr(stripped.rstrip(";"), line_num)
+                out.append(self.generator.emit_standalone_call(target_indent, expr_code))
                 idx += 1
                 continue
 
@@ -1060,81 +972,12 @@ class ForgeQLTranspiler:
 
         return out, idx
 
-    def render_user_functions(self) -> List[str]:
-        lines: List[str] = []
-        for ufunc in self.user_funcs.values():
-            tpl_params = ", ".join(f"typename T_{p.name}" for p in ufunc.params)
-            fn_params = ", ".join(f"T_{p.name} {p.name}" for p in ufunc.params)
-            ret_type = "auto" if ufunc.has_return else "void"
-
-            take_params = [p.name for p in ufunc.params if p.take]
-            borrow_params = [p.name for p in ufunc.params if not p.take]
-
-            if tpl_params:
-                lines.append(f"template <{tpl_params}>")
-            lines.append(f"{ret_type} {ufunc.cpp_name}({fn_params}) {{")
-
-            if take_params:
-                lines.append(
-                    f"    // [MEMORY_RULE: ПРАВО ВЛАДЕНИЯ (take) передано для: {', '.join(take_params)} - ОБЯЗАТЕЛЬНО освободи через delete / delete[]!]"
-                )
-            if borrow_params:
-                lines.append(
-                    f"    // [MEMORY_RULE: ТОЛЬКО ЧТЕНИЕ/ИСПОЛЬЗОВАНИЕ для: {', '.join(borrow_params)} - ЗАПРЕЩЕНО вызывать delete/free!]"
-                )
-
-            lines.extend(ufunc.body_cpp)
-            lines.append("}")
-            lines.append("")
-        return lines
-
-    def render_abstract_functions(self) -> List[str]:
-        lines: List[str] = []
-        for adef in self.abstracts.values():
-            tpl_params = ", ".join(f"typename T_{p.name} = int" for p in adef.params)
-            fn_params = ", ".join(f"T_{p.name} {p.name} = T_{p.name}{{}}" for p in adef.params)
-            ret_type = "void" if adef.kind == "AF" else "bool"
-
-            take_params = [p.name for p in adef.params if p.take]
-            borrow_params = [p.name for p in adef.params if not p.take]
-
-            if tpl_params:
-                lines.append(f"template <{tpl_params}>")
-            lines.append(f"{ret_type} {adef.cpp_name}({fn_params}) {{")
-
-            if take_params:
-                lines.append(
-                    f"    // [MEMORY_RULE: ПРАВО ВЛАДЕНИЯ (take) передано для: {', '.join(take_params)} - ОБЯЗАТЕЛЬНО освободи через delete / delete[]!]"
-                )
-            if borrow_params:
-                lines.append(
-                    f"    // [MEMORY_RULE: ТОЛЬКО ЧТЕНИЕ/ИСПОЛЬЗОВАНИЕ для: {', '.join(borrow_params)} - ЗАПРЕЩЕНО вызывать delete/free!]"
-                )
-
-            if adef.kind == "AF":
-                lines.extend(adef.body_cpp)
-            else:
-                for step in adef.steps:
-                    self.ai_tasks_count += 1
-                    lines.append(
-                        f"    // [AI_TASK: {adef.kind} {adef.raw_name} - [{step.key}] {step.description} <{step.var_name}>]"
-                    )
-                lines.append("    return false;")
-
-            lines.append("}")
-            lines.append("")
-        return lines
-
     def transpile(self, source: str) -> str:
-        self.env = EnvConfig()
+        self.generator = load_generator(self.gen_module)
         self.abstracts = {}
         self.user_funcs = {}
         self.ai_tasks_count = 0
         self.declared_vars = {}
-        self.needs_vec2 = False
-        self.needs_input_helper = False
-        self.auto_includes = set()
-        self.custom_includes = []
         self.imported_modules = set()
         self.extension_blocks = []
         self.mem_tracker = MemoryTracker()
@@ -1143,80 +986,35 @@ class ForgeQLTranspiler:
         raw_lines = source.splitlines()
         main_body, _ = self.parse_statements(raw_lines, 0, 0, "    ", in_call_ac=False)
         self.mem_tracker.verify_all_freed("главного блока main()")
-        user_defs = self.render_user_functions()
-        abstract_defs = self.render_abstract_functions()
 
-        header_lines: List[str] = []
+        added_tasks = self.generator.count_abstract_tasks(self.abstracts)
+        self.ai_tasks_count += added_tasks
 
-        all_std_includes: List[str] = []
-        for inc in self.env.allow:
-            formatted = f"#include <{inc}>"
-            if formatted not in all_std_includes:
-                all_std_includes.append(formatted)
-        for inc in sorted(self.auto_includes):
-            formatted = f"#include {inc}"
-            if formatted not in all_std_includes:
-                all_std_includes.append(formatted)
-
-        header_lines.extend(all_std_includes)
-        for c_inc in self.custom_includes:
-            if c_inc not in header_lines:
-                header_lines.append(c_inc)
-        if all_std_includes or self.custom_includes:
-            header_lines.append("")
-
-        if self.needs_vec2:
-            header_lines.extend(
-                [
-                    "struct Vec2 {",
-                    "    double x;",
-                    "    double y;",
-                    "};",
-                    "",
-                ]
-            )
-
-        if self.needs_input_helper:
-            header_lines.extend(
-                [
-                    'inline std::string forgeql_input(const std::string& prompt = "") {',
-                    "    if (!prompt.empty()) std::cout << prompt;",
-                    "    std::string val;",
-                    "    std::getline(std::cin, val);",
-                    "    return val;",
-                    "}",
-                    "",
-                ]
-            )
-
-        full_lines = (
-            header_lines
-            + self.extension_blocks
-            + user_defs
-            + abstract_defs
-            + ["int main() {"]
-            + main_body
-            + ["    return 0;", "}"]
+        return self.generator.assemble(
+            extension_blocks=self.extension_blocks,
+            user_funcs=self.user_funcs,
+            abstracts=self.abstracts,
+            main_body=main_body,
         )
-        return "\n".join(full_lines)
 
 
-def main():
+def main() -> None:
     if len(sys.argv) < 2:
-        print("Использование: python parser.py <input.cpp> [output.cpp]")
+        print("Использование: python parser.py <input.cpp> [output.cpp] [gen_module]")
         sys.exit(1)
 
     in_path = sys.argv[1]
     out_path = sys.argv[2] if len(sys.argv) > 2 else in_path
+    gen_module = sys.argv[3] if len(sys.argv) > 3 else "genCpp"
 
     with open(in_path, "r", encoding="utf-8") as f:
         src = f.read()
 
-    transpiler = ForgeQLTranspiler()
-    cpp_code = transpiler.transpile(src)
+    transpiler = SCLTTranspiler(gen_module=gen_module)
+    output_code = transpiler.transpile(src)
 
     with open(out_path, "w", encoding="utf-8") as f:
-        f.write(cpp_code + "\n")
+        f.write(output_code + "\n")
     print(f"Сгенерировано: {out_path}")
 
 

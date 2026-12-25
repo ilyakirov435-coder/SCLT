@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import importlib
 from pathlib import Path
 import re
 import shutil
@@ -9,9 +10,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog
 
 import core
-import decompiler as fqld
-import inspector as fqli
-import parser as fql
+import parser as sclt
 from .editor import CodeEditor, SlimScrollbar, pick_mono_font
 from .highlighter import SyntaxHighlighter
 
@@ -28,6 +27,8 @@ APP_THEMES = {
         "btn_active": "#e5e7eb",
         "list_select_bg": "#eff6ff",
         "list_select_fg": "#2563eb",
+        "scroll_thumb": "#e2e4e9",
+        "scroll_hover": "#c5c9d2",
         "prompt_err": "#ec4899",
         "prompt_ok": "#10b981",
         "prompt_info": "#6366f1",
@@ -47,6 +48,8 @@ APP_THEMES = {
         "btn_active": "#323232",
         "list_select_bg": "#262f3d",
         "list_select_fg": "#60a5fa",
+        "scroll_thumb": "#333333",
+        "scroll_hover": "#4b4b4b",
         "prompt_err": "#f43f5e",
         "prompt_ok": "#34d399",
         "prompt_info": "#818cf8",
@@ -120,6 +123,50 @@ def _extract_error_line(err_msg: str) -> int | None:
     return None
 
 
+def _load_lang_config() -> dict[str, str]:
+    langs: dict[str, str] = {}
+    candidates = [
+        Path(__file__).resolve().parent / "config.txt",
+        core.get_app_dir() / "ide" / "config.txt",
+        core.get_bundle_dir() / "ide" / "config.txt",
+    ]
+    for cfg_path in candidates:
+        if cfg_path.is_file():
+            try:
+                for raw in cfg_path.read_text(encoding="utf-8").splitlines():
+                    line = raw.strip()
+                    if not line or line.startswith(("#", "//")):
+                        continue
+                    if "=" in line:
+                        lang_name, gen_name = line.split("=", 1)
+                        lang_name = lang_name.strip()
+                        gen_name = gen_name.strip()
+                        if lang_name and gen_name:
+                            langs[lang_name] = gen_name
+                if langs:
+                    return langs
+            except OSError:
+                pass
+    return {"cpp": "genCpp"}
+
+
+def _clean_pkg_name(gen_module: str) -> str:
+    pkg = gen_module.strip()
+    if pkg.endswith(".py"):
+        pkg = pkg[:-3]
+    return pkg or "genCpp"
+
+
+def _load_lang_subpackage(gen_module: str, role: str):
+    pkg = _clean_pkg_name(gen_module)
+    for mod_path in (f"langs.{pkg}.{role}", f"langs.{pkg}"):
+        try:
+            return importlib.import_module(mod_path)
+        except ImportError:
+            continue
+    raise ImportError(f"Модуль '{role}' не найден в пакете 'langs.{pkg}'.")
+
+
 class MinimalButton(tk.Label):
     def __init__(self, master, text: str, command, font=("Segoe UI", 9)) -> None:
         self._cmd = command
@@ -164,9 +211,10 @@ class MinimalButton(tk.Label):
 
 
 class AnalysisWindow(tk.Toplevel):
-    def __init__(self, master: tk.Tk, theme: str = "light") -> None:
+    def __init__(self, master: tk.Tk, theme: str = "light", gen_module: str = "genCpp") -> None:
         super().__init__(master)
         self._theme = theme
+        self._gen_module = gen_module
         self.title("SCLT — Analysis")
         self.geometry("1160x740")
         self.minsize(840, 520)
@@ -274,6 +322,9 @@ class AnalysisWindow(tk.Toplevel):
         self.after(20, lambda: _apply_windows_titlebar(self, self._theme))
         self._write_log("Загрузите или вставьте код в оба поля и нажмите Run", kind="info")
 
+    def set_gen_module(self, gen_module: str) -> None:
+        self._gen_module = gen_module
+
     def apply_theme(self, theme: str) -> None:
         self._theme = theme
         t = APP_THEMES[theme]
@@ -353,14 +404,16 @@ class AnalysisWindow(tk.Toplevel):
         output_code = self.output_editor.get_text()
 
         try:
-            inspector = fqli.ForgeQLInspector(input_code, output_code)
+            sclti = _load_lang_subpackage(self._gen_module, "inspector")
+            inspector_cls = getattr(sclti, "SCLTInspector")
+            inspector = inspector_cls(input_code, output_code)
             score, level = inspector.run_all_checks()
 
-            in_funcs, _ = fqli.parse_declarations(fqli.tokenize_cpp(input_code))
-            out_funcs, _ = fqli.parse_declarations(fqli.tokenize_cpp(output_code))
+            in_funcs, _ = sclti.parse_declarations(sclti.tokenize_cpp(input_code))
+            out_funcs, _ = sclti.parse_declarations(sclti.tokenize_cpp(output_code))
             new_funcs = [fn for fn in out_funcs if fn not in in_funcs]
 
-            report = fqli.format_report(inspector, score, level, new_funcs)
+            report = sclti.format_report(inspector, score, level, new_funcs)
         except Exception as exc:
             self._write_log(f"Ошибка анализа: {exc}", kind="err")
             return
@@ -369,7 +422,7 @@ class AnalysisWindow(tk.Toplevel):
         self._write_log(report, kind=kind)
 
 
-class ForgeQLApp:
+class SCLTApp:
     def __init__(self) -> None:
         _dpi_awareness()
         self.root = tk.Tk()
@@ -392,6 +445,9 @@ class ForgeQLApp:
         self._analysis_win: AnalysisWindow | None = None
         self._toolbar_buttons: list[MinimalButton] = []
         self._compiling = False
+
+        self.lang_map: dict[str, str] = _load_lang_config()
+        self.selected_lang: str = next(iter(self.lang_map.keys()), "cpp")
 
         self.total_dir = Path(core.ensure_total()).resolve()
         self.current_dir = self.total_dir
@@ -442,6 +498,13 @@ class ForgeQLApp:
         self.theme_btn = MinimalButton(self.toolbar, "Light", self.toggle_theme, font=ui_font)
         self.theme_btn.pack(side="right", padx=(2, 16), pady=6)
         self._toolbar_buttons.append(self.theme_btn)
+
+        self.lang_btn = MinimalButton(self.toolbar, self.selected_lang, self._show_lang_menu, font=ui_font)
+        self.lang_btn.pack(side="right", padx=(2, 2), pady=6)
+        self._toolbar_buttons.append(self.lang_btn)
+
+        self.lang_menu = tk.Menu(self.root, tearoff=0, font=ui_font)
+        self._rebuild_lang_menu()
 
         self.cursor_lbl = tk.Label(self.toolbar, text="Ln 1, Col 0", font=("Segoe UI", 8))
         self.cursor_lbl.pack(side="right", padx=10)
@@ -531,8 +594,39 @@ class ForgeQLApp:
         self.editor = CodeEditor(self._body, theme=self._theme)
         self.editor.pack(side="left", fill="both", expand=True)
         self.highlighter = SyntaxHighlighter(self.editor.text, theme=self._theme)
-        self.highlighter.set_mode("fql")
+        self.highlighter.set_mode("sclt")
         self.editor.set_listener(self._on_edit)
+
+    def _rebuild_lang_menu(self) -> None:
+        self.lang_menu.delete(0, "end")
+        for lang_name in self.lang_map:
+            self.lang_menu.add_command(
+                label=lang_name,
+                command=lambda l=lang_name: self._select_lang(l),
+            )
+
+    def _show_lang_menu(self) -> None:
+        fresh_map = _load_lang_config()
+        if fresh_map:
+            self.lang_map = fresh_map
+            if self.selected_lang not in self.lang_map:
+                self.selected_lang = next(iter(self.lang_map.keys()), "cpp")
+                self.lang_btn.configure(text=self.selected_lang)
+            self._rebuild_lang_menu()
+        x = self.lang_btn.winfo_rootx()
+        y = self.lang_btn.winfo_rooty() + self.lang_btn.winfo_height()
+        try:
+            self.lang_menu.tk_popup(x, y)
+        finally:
+            self.lang_menu.grab_release()
+
+    def _select_lang(self, lang_name: str) -> None:
+        self.selected_lang = lang_name
+        self.lang_btn.configure(text=lang_name)
+        gen_name = self.lang_map.get(lang_name, "genCpp")
+        if self._analysis_win is not None and self._analysis_win.winfo_exists():
+            self._analysis_win.set_gen_module(gen_name)
+        self._log(f"Target language: {lang_name} ({gen_name})", kind="info")
 
     def _apply_theme(self, theme: str) -> None:
         self._theme = theme
@@ -560,7 +654,14 @@ class ForgeQLApp:
             selectbackground=t["list_select_bg"],
             selectforeground=t["list_select_fg"],
         )
+        self.list_scroll.apply_colors(t["sidebar_bg"], t["scroll_thumb"], t["scroll_hover"])
         self.file_menu.configure(
+            bg=t["sidebar_bg"],
+            fg=t["text_primary"],
+            activebackground=t["list_select_bg"],
+            activeforeground=t["list_select_fg"],
+        )
+        self.lang_menu.configure(
             bg=t["sidebar_bg"],
             fg=t["text_primary"],
             activebackground=t["list_select_bg"],
@@ -647,7 +748,7 @@ class ForgeQLApp:
     def _detect_hl_mode(self, content: str) -> str:
         if re.search(r"(^\s*#include\b|\bint\s+main\s*\(|\bstd::)", content, re.M):
             return "cpp"
-        return "fql"
+        return "sclt"
 
     def _on_edit(self) -> None:
         if self._compiling:
@@ -922,13 +1023,21 @@ class ForgeQLApp:
         self._log(f"Saved: {self._rel_path(target)}", kind="ok")
         return True
 
+    def _create_transpiler(self):
+        gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+        transpiler_cls = getattr(sclt, "SCLTTranspiler")
+        try:
+            return transpiler_cls(gen_module=gen_module)
+        except TypeError:
+            return transpiler_cls()
+
     def action_check(self) -> None:
         if self._compiling:
             return
         try:
-            transpiler = fql.ForgeQLTranspiler()
+            transpiler = self._create_transpiler()
             transpiler.transpile(self.editor.get_text())
-        except SyntaxError as exc:
+        except Exception as exc:
             err_msg = str(exc)
             err_line = _extract_error_line(err_msg)
             if err_line is not None:
@@ -1003,11 +1112,17 @@ class ForgeQLApp:
         self.editor.clear_error()
         self._compiling = True
         self.editor.text.configure(state="disabled")
-        self._log("Compiling line by line...", kind="info")
+        self._log(f"Compiling ({self.selected_lang}) line by line...", kind="info")
 
         name = self.current.stem if self.current else "program"
-        compile_fn = getattr(core, "compile_fql", None) or getattr(core, "compile_ign")
-        result = compile_fn(source_code, name=name, root=self.root, target_path=self.current)
+        gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+        result = core.compile_sclt(
+            source_code,
+            name=name,
+            root=self.root,
+            target_path=self.current,
+            gen_module=gen_module,
+        )
 
         if not result.ok:
             self._animate_error_and_rollback(source_code, result.error or "Transpilation error", result.error_line)
@@ -1016,14 +1131,14 @@ class ForgeQLApp:
         cpp_code = result.cpp
         tasks_count = result.tasks
         if result.copied:
-            clip = "AI prompt copied to clipboard"
+            clip = "copied to clipboard"
         elif result.prompt_path is not None:
-            clip = f"prompt: {self._rel_path(result.prompt_path)}"
+            clip = f"saved: {self._rel_path(result.prompt_path)}"
         else:
             clip = "clipboard unavailable"
 
         target_info = self._rel_path(self.current) if self.current is not None else "buffer updated (unsaved)"
-        msg = f"Compiled in-place: {target_info} • AI tasks: {tasks_count} • {clip}"
+        msg = f"Compiled [{self.selected_lang}] in-place: {target_info} • AI tasks: {tasks_count} • {clip}"
         self._animate_in_place(source_code, cpp_code, msg, hl_mode="cpp", write_to_disk=False)
 
     def action_decomp(self) -> None:
@@ -1037,7 +1152,10 @@ class ForgeQLApp:
         self._log("Decompiling line by line...", kind="info")
 
         try:
-            decomp = fqld.ForgeQLDecompiler()
+            gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+            scltd = _load_lang_subpackage(gen_module, "decompiler")
+            decomp_cls = getattr(scltd, "SCLTDecompiler")
+            decomp = decomp_cls()
             dsl_code = decomp.decompile(source_code)
             if not dsl_code.strip():
                 raise SyntaxError("Не удалось восстановить DSL из текущего кода")
@@ -1048,7 +1166,7 @@ class ForgeQLApp:
 
         target_info = self._rel_path(self.current) if self.current is not None else "buffer updated (unsaved)"
         msg = f"Decompiled in-place: {target_info}"
-        self._animate_in_place(source_code, dsl_code, msg, hl_mode="fql", write_to_disk=True)
+        self._animate_in_place(source_code, dsl_code, msg, hl_mode="sclt", write_to_disk=True)
 
     def _animate_error_and_rollback(self, backup_code: str, err_msg: str, err_line: int | None) -> None:
         src_lines = backup_code.splitlines()
@@ -1086,15 +1204,14 @@ class ForgeQLApp:
         scan(0)
 
     def action_Analysis(self) -> None:
+        gen_module = self.lang_map.get(self.selected_lang, "genCpp")
         if self._analysis_win is not None and self._analysis_win.winfo_exists():
+            self._analysis_win.set_gen_module(gen_module)
             self._analysis_win.lift()
             self._analysis_win.focus_force()
             return
-        self._analysis_win = AnalysisWindow(self.root, theme=self._theme)
+        self._analysis_win = AnalysisWindow(self.root, theme=self._theme, gen_module=gen_module)
 
     def _on_close(self) -> None:
         if self._confirm_discard():
             self.root.destroy()
-
-
-IgnisApp = ForgeQLApp
