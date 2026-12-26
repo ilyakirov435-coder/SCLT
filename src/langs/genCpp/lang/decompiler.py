@@ -1,0 +1,970 @@
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
+
+
+def _resolve_program_dir() -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    here = Path(__file__).resolve().parent
+    if here.name == "lang" and here.parent.parent.name == "langs":
+        return here.parent.parent.parent
+    if here.parent.name == "langs":
+        return here.parent.parent
+    return here
+
+
+PROGRAM_DIR = _resolve_program_dir()
+if str(PROGRAM_DIR) not in sys.path:
+    sys.path.insert(0, str(PROGRAM_DIR))
+
+try:
+    from langs.genCpp.log import msg, normalize_lang
+except ImportError:
+    def normalize_lang(lang: Optional[str]) -> str:
+        if not lang:
+            return "eng"
+        val = lang.strip().lower()
+        return "ru" if val in ("ru", "rus", "russian") else "eng"
+
+    def msg(lang: str, key: str, **kwargs) -> str:
+        defaults = {
+            "decomp_usage": "Использование: python decompiler.py <input.cpp> [output.cpp]"
+            if normalize_lang(lang) == "ru"
+            else "Usage: python decompiler.py <input.cpp> [output.cpp]",
+            "decomp_done": "Декомпилировано: {out_path}"
+            if normalize_lang(lang) == "ru"
+            else "Decompiled: {out_path}",
+        }
+        tmpl = defaults.get(key, key)
+        return tmpl.format(**kwargs) if kwargs else tmpl
+
+
+HELPER_FN_MAP: Dict[str, str] = {
+    "sclt_input": "input",
+    "sclt_read_file": "read_file",
+    "sclt_read_lines": "read_lines",
+    "sclt_write_file": "write_file",
+    "sclt_append_file": "append_file",
+    "sclt_file_exists": "file_exists",
+    "sclt_find_files": "find_files",
+    "sclt_contains": "contains",
+    "sclt_read_line": "read_line",
+    "sclt_write": "write",
+}
+
+HELPER_DEFS_PREFIXES = (
+    "inline std::string sclt_input",
+    "inline std::string sclt_read_file",
+    "inline std::vector<std::string> sclt_read_lines",
+    "inline bool sclt_write_file",
+    "inline bool sclt_append_file",
+    "inline bool sclt_file_exists",
+    "inline std::vector<std::string> sclt_find_files",
+    "inline bool sclt_contains",
+    "inline std::string sclt_read_line",
+    "inline void sclt_write",
+)
+
+
+def _sanitize_ident(name: str) -> str:
+    return name.strip().replace("-", "_")
+
+
+class SCLTDecompiler:
+    def __init__(self, lang: str = "eng") -> None:
+        self.lang: str = normalize_lang(lang)
+        self.af_names: Set[str] = set()
+        self.ac_names: Set[str] = set()
+        self.user_func_names: Set[str] = set()
+        self.imported_symbols: Set[str] = set()
+        self.imported_modules: Set[str] = set()
+        self.ident_to_raw: Dict[str, str] = {}
+        self.marked_imports: List[str] = []
+        self.extra_includes: List[str] = []
+
+    def _restore_ident(self, ident: str) -> str:
+        return self.ident_to_raw.get(ident, ident)
+
+    def _collect_module_symbols(self, mod_name: str) -> Set[str]:
+        """Считывает имена функций, абстракций и констант из extension/<mod_name>.cpp, чтобы не дублировать их."""
+        symbols: Set[str] = set()
+        base_name = mod_name[:-4] if mod_name.endswith(".cpp") else mod_name
+        ext_dir = PROGRAM_DIR / "extension"
+        cpp_ext = ext_dir / f"{base_name}.cpp"
+        if not cpp_ext.is_file():
+            return symbols
+        try:
+            text = cpp_ext.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return symbols
+
+        for line in text.splitlines():
+            s = line.strip()
+            m_def = re.match(r"^def\s+([A-Za-z_][A-Za-z0-9_-]*)\s*\(", s)
+            if m_def:
+                raw = m_def.group(1)
+                symbols.add(raw)
+                symbols.add(_sanitize_ident(raw))
+                continue
+            m_cr = re.match(r"^(?:create\s+(?:afunc|aclass)|CREATE\s+(?:AF|AC))\s+([A-Za-z0-9_-]+)\s*\(", s)
+            if m_cr:
+                raw = m_cr.group(1)
+                symbols.add(raw)
+                symbols.add(_sanitize_ident(raw))
+                continue
+            m_const = re.match(r"^const\s+([A-Za-z_][A-Za-z0-9_-]*)\s*=", s)
+            if m_const:
+                raw = m_const.group(1)
+                symbols.add(raw)
+                symbols.add(_sanitize_ident(raw))
+        return symbols
+
+    def _split_top_level(self, text: str, sep: str = ",") -> List[str]:
+        parts: List[str] = []
+        current: List[str] = []
+        depth = 0
+        in_str = False
+        str_char = ""
+        i = 0
+        while i < len(text):
+            ch = text[i]
+            if in_str:
+                current.append(ch)
+                if ch == "\\" and i + 1 < len(text):
+                    current.append(text[i + 1])
+                    i += 2
+                    continue
+                if ch == str_char:
+                    in_str = False
+            else:
+                if ch in ('"', "'"):
+                    in_str = True
+                    str_char = ch
+                    current.append(ch)
+                elif ch in ("(", "[", "{"):
+                    depth += 1
+                    current.append(ch)
+                elif ch in (")", "]", "}"):
+                    depth -= 1
+                    current.append(ch)
+                elif text[i : i + len(sep)] == sep and depth == 0:
+                    parts.append("".join(current).strip())
+                    current = []
+                    i += len(sep)
+                    continue
+                else:
+                    current.append(ch)
+            i += 1
+        if current:
+            val = "".join(current).strip()
+            if val:
+                parts.append(val)
+        return parts
+
+    def _convert_logical_ops(self, expr: str) -> str:
+        out: List[str] = []
+        i = 0
+        n = len(expr)
+        while i < n:
+            ch = expr[i]
+            if ch in ('"', "'"):
+                quote = ch
+                start = i
+                i += 1
+                while i < n:
+                    if expr[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if expr[i] == quote:
+                        i += 1
+                        break
+                    i += 1
+                out.append(expr[start:i])
+                continue
+            if expr[i : i + 2] == "&&":
+                out.append(" and ")
+                i += 2
+                continue
+            if expr[i : i + 2] == "||":
+                out.append(" or ")
+                i += 2
+                continue
+            if ch == "!" and (i + 1 >= n or expr[i + 1] != "="):
+                out.append("not ")
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+        res = "".join(out)
+        res = re.sub(r"\s{2,}", " ", res)
+        return res.strip()
+
+    def _strip_outer_parens(self, expr: str) -> str:
+        expr = expr.strip()
+        while expr.startswith("(") and expr.endswith(")"):
+            depth = 0
+            wraps = True
+            for i, ch in enumerate(expr):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0 and i < len(expr) - 1:
+                        wraps = False
+                        break
+            if wraps:
+                expr = expr[1:-1].strip()
+            else:
+                break
+        return expr
+
+    def _convert_expr(self, expr: str) -> str:
+        expr = expr.strip()
+
+        vec2_m = re.match(
+            r"^Vec2\s*\{\s*static_cast<double>\((.+)\)\s*,\s*static_cast<double>\((.+)\)\s*\}$",
+            expr,
+        )
+        if vec2_m:
+            x = self._convert_expr(vec2_m.group(1))
+            y = self._convert_expr(vec2_m.group(2))
+            return f"Vec2({x}, {y})"
+
+        vec2_simple_m = re.match(r"^Vec2\s*\{(.+)\}$", expr)
+        if vec2_simple_m:
+            parts = [self._convert_expr(p) for p in self._split_top_level(vec2_simple_m.group(1), ",")]
+            return f"Vec2({', '.join(parts)})"
+
+        vec3_m = re.match(
+            r"^Vec3\s*\{\s*static_cast<double>\((.+)\)\s*,\s*static_cast<double>\((.+)\)\s*,\s*static_cast<double>\((.+)\)\s*\}$",
+            expr,
+        )
+        if vec3_m:
+            x = self._convert_expr(vec3_m.group(1))
+            y = self._convert_expr(vec3_m.group(2))
+            z = self._convert_expr(vec3_m.group(3))
+            return f"Vec3({x}, {y}, {z})"
+
+        vec3_simple_m = re.match(r"^Vec3\s*\{(.+)\}$", expr)
+        if vec3_simple_m:
+            parts = [self._convert_expr(p) for p in self._split_top_level(vec3_simple_m.group(1), ",")]
+            return f"Vec3({', '.join(parts)})"
+
+        vec_lit_m = re.match(r"^std::vector<[^>]+>\s*\{(.*)\}$", expr)
+        if vec_lit_m:
+            inner = vec_lit_m.group(1).strip()
+            parts = [self._convert_expr(p) for p in self._split_top_level(inner, ",")] if inner else []
+            return f"[{', '.join(parts)}]"
+
+        neg_m = re.match(r"^-\((\d+(?:\.\d+)?)\)$", expr)
+        if neg_m:
+            return f"-{neg_m.group(1)}"
+
+        expr = re.sub(
+            r"\bstd::(pow|sqrt|cbrt|hypot|exp|exp2|log|log10|log2|abs|fmod|ceil|floor|round|trunc|fma|gcd|lcm|clamp)\b",
+            r"\1",
+            expr,
+        )
+
+        def _repl_call(m_call):
+            fn = m_call.group(1)
+            if fn in HELPER_FN_MAP:
+                return f"{HELPER_FN_MAP[fn]}("
+            return f"{self._restore_ident(fn)}("
+
+        expr = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(", _repl_call, expr)
+        return expr
+
+    def _extract_brace_block(self, lines: List[str], start_idx: int) -> Tuple[List[str], int]:
+        depth = 0
+        opened = False
+        body: List[str] = []
+        idx = start_idx
+
+        while idx < len(lines):
+            line = lines[idx]
+            for ch in line:
+                if ch == "{":
+                    depth += 1
+                    opened = True
+                elif ch == "}":
+                    depth -= 1
+
+            if opened:
+                if idx > start_idx and depth > 0:
+                    body.append(line)
+                if depth == 0:
+                    return body, idx + 1
+            idx += 1
+
+        return body, idx
+
+    def _parse_func_params(self, fn_args_raw: str, body_lines: List[str]) -> List[str]:
+        take_set: Set[str] = set()
+        for bl in body_lines:
+            m = re.search(
+                r"//\s*\[MEMORY_RULE:\s*(?:ПРАВО ВЛАДЕНИЯ \(take\) передано для|OWNERSHIP \(take\) transferred for):\s*([^\]]+?)\s*[-—]",
+                bl,
+            )
+            if m:
+                for p in m.group(1).split(","):
+                    take_set.add(p.strip())
+
+        if not fn_args_raw.strip():
+            return []
+
+        params_out: List[str] = []
+        for raw_param in self._split_top_level(fn_args_raw, ","):
+            p = raw_param.split("=")[0].strip()
+            tokens = p.split()
+            if not tokens:
+                continue
+            p_name = tokens[-1].lstrip("*&")
+            if p_name in take_set:
+                params_out.append(f"take {p_name}")
+            else:
+                params_out.append(p_name)
+        return params_out
+
+    def _decompile_statements(self, lines: List[str], indent_level: int = 0) -> List[str]:
+        out: List[str] = []
+        indent = "    " * indent_level
+        idx = 0
+
+        while idx < len(lines):
+            raw = lines[idx]
+            stripped = raw.strip()
+
+            if not stripped:
+                idx += 1
+                continue
+
+            if stripped in ("gen_mem_take", "gen_mem_borrow", "gen_ctx_flag"):
+                idx += 1
+                continue
+
+            if stripped.startswith("// [MEMORY_RULE:"):
+                idx += 1
+                continue
+
+            free_abs_m = re.match(
+                r"^//\s*\[SCLT:\s*(?:сущность\s+)?(afunc|aclass)\s+'([A-Za-z0-9_-]+)'\s+(?:освобождена|freed)\]$",
+                stripped,
+            )
+            if free_abs_m:
+                out.append(f"{indent}free {free_abs_m.group(1)} {free_abs_m.group(2)};")
+                idx += 1
+                continue
+
+            if stripped.startswith(("// [AI_TASK: контекстный флаг", "// [AI_TASK: context flag")):
+                if idx + 1 < len(lines) and re.match(
+                    r"^bool\s+[A-Za-z0-9_]+\s*=\s*false;$", lines[idx + 1].strip()
+                ):
+                    idx += 2
+                    continue
+                idx += 1
+                continue
+
+            ai_step_m = re.match(
+                r"^//\s*\[AI_TASK:\s*(?:(?:AC|aclass)\s+[A-Za-z0-9_-]+\s*[-—]\s*)?\[([^\]]+)\]\s*(.*?)(?:\s*<([A-Za-z0-9_-]+)>)?\s*\]$",
+                stripped,
+            )
+            if ai_step_m:
+                key, desc, var_name = ai_step_m.group(1), ai_step_m.group(2), ai_step_m.group(3)
+                if var_name:
+                    out.append(f'{indent}"{key}" = spec("{desc}", {var_name});')
+                else:
+                    out.append(f'{indent}"{key}" = spec("{desc}");')
+                idx += 1
+                continue
+
+            if stripped.startswith("//"):
+                out.append(f"{indent}{stripped}")
+                idx += 1
+                continue
+
+            if stripped == "return 0;" and indent_level == 0:
+                idx += 1
+                continue
+
+            if stripped == "return;":
+                out.append(f"{indent}return;")
+                idx += 1
+                continue
+
+            if stripped == "break;":
+                out.append(f"{indent}break;")
+                idx += 1
+                continue
+
+            if stripped == "continue;":
+                out.append(f"{indent}continue;")
+                idx += 1
+                continue
+
+            ret_m = re.match(r"^return\s+(.+);$", stripped)
+            if ret_m:
+                expr = self._convert_expr(ret_m.group(1))
+                out.append(f"{indent}return {expr};")
+                idx += 1
+                continue
+
+            const_m = re.match(
+                r"^constexpr\s+(?:std::string_view|auto|int|double|float|bool|[A-Za-z_][A-Za-z0-9_:<>]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+);$",
+                stripped,
+            )
+            if const_m:
+                c_name = const_m.group(1)
+                rhs = self._convert_expr(const_m.group(2))
+                out.append(f"{indent}const {c_name} = {rhs};")
+                idx += 1
+                continue
+
+            stack_list_m = re.match(
+                r"^std::array<([^,>]+),\s*(\d+)>\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{(.*)\};$",
+                stripped,
+            )
+            if stack_list_m:
+                size_str = stack_list_m.group(2)
+                var_name = stack_list_m.group(3)
+                inner = stack_list_m.group(4).strip()
+                parts = [self._convert_expr(p) for p in self._split_top_level(inner, ",")] if inner else []
+                out.append(f"{indent}stack {var_name}[{size_str}] = [{', '.join(parts)}];")
+                idx += 1
+                continue
+
+            stack_decl_m = re.match(
+                r"^std::array<([^,>]+),\s*(\d+)>\s+([A-Za-z_][A-Za-z0-9_]*);$",
+                stripped,
+            )
+            if stack_decl_m:
+                size_str = stack_decl_m.group(2)
+                var_name = stack_decl_m.group(3)
+                if idx + 1 < len(lines):
+                    fill_m = re.match(
+                        rf"^{re.escape(var_name)}\.fill\((.+)\);$",
+                        lines[idx + 1].strip(),
+                    )
+                    if fill_m:
+                        fill_expr = self._convert_expr(fill_m.group(1))
+                        out.append(f"{indent}stack {var_name}[{size_str}] = {fill_expr};")
+                        idx += 2
+                        continue
+                out.append(f"{indent}stack {var_name}[{size_str}] = 0;")
+                idx += 1
+                continue
+
+            fstream_m = re.match(
+                r"^std::fstream\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((.+)\);$",
+                stripped,
+            )
+            if fstream_m:
+                var_name = fstream_m.group(1)
+                f_args = self._split_top_level(fstream_m.group(2), ",")
+                path_expr = self._convert_expr(f_args[0]) if f_args else '""'
+                flags_raw = f_args[1] if len(f_args) > 1 else ""
+                if "app" in flags_raw:
+                    mode = '"a"'
+                elif "out" in flags_raw and "in" in flags_raw:
+                    mode = '"rw"'
+                elif "out" in flags_raw:
+                    mode = '"w"'
+                else:
+                    mode = '"r"'
+                out.append(f"{indent}alloc {var_name} = file({path_expr}, {mode});")
+                idx += 1
+                continue
+
+            fclose_m = re.match(
+                r"^if\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\.is_open\(\)\s*\)\s*\1\.close\(\);$",
+                stripped,
+            )
+            if fclose_m:
+                out.append(f"{indent}free {fclose_m.group(1)};")
+                idx += 1
+                continue
+
+            alloc_arr_m = re.match(
+                r"^([A-Za-z_][A-Za-z0-9_:<>*]*)\*\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*new\s+([A-Za-z_][A-Za-z0-9_:<>*]*)\[(.+)\];$",
+                stripped,
+            )
+            if alloc_arr_m:
+                var_name = alloc_arr_m.group(2)
+                cpp_type = alloc_arr_m.group(3)
+                size_expr = self._convert_expr(alloc_arr_m.group(4))
+                out.append(f"{indent}alloc {var_name} = {cpp_type}[{size_expr}];")
+                idx += 1
+                continue
+
+            alloc_val_m = re.match(
+                r"^auto\*\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*new\s+[A-Za-z_][A-Za-z0-9_:<>*]*\((.+)\);$",
+                stripped,
+            )
+            if alloc_val_m:
+                var_name = alloc_val_m.group(1)
+                rhs_expr = self._convert_expr(alloc_val_m.group(2))
+                out.append(f"{indent}alloc {var_name} = {rhs_expr};")
+                idx += 1
+                continue
+
+            alloc_obj_m = re.match(
+                r"^([A-Za-z_][A-Za-z0-9_:<>*]*)\*\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*new\s+([A-Za-z_][A-Za-z0-9_:<>*]*)\((.*)\);$",
+                stripped,
+            )
+            if alloc_obj_m:
+                var_name = alloc_obj_m.group(2)
+                cpp_type = alloc_obj_m.group(3)
+                args_raw = alloc_obj_m.group(4).strip()
+                args = (
+                    [self._convert_expr(a) for a in self._split_top_level(args_raw, ",")]
+                    if args_raw
+                    else []
+                )
+                out.append(f"{indent}alloc {var_name} = {cpp_type}({', '.join(args)});")
+                idx += 1
+                continue
+
+            free_m = re.match(r"^delete(?:\[\])?\s+([A-Za-z_][A-Za-z0-9_]*);$", stripped)
+            if free_m:
+                var_name = free_m.group(1)
+                out.append(f"{indent}free {var_name};")
+                if idx + 1 < len(lines) and lines[idx + 1].strip() == f"{var_name} = nullptr;":
+                    idx += 2
+                else:
+                    idx += 1
+                continue
+
+            if stripped == "std::cout << std::endl;":
+                out.append(f"{indent}print();")
+                idx += 1
+                continue
+
+            cout_m = re.match(r"^std::cout\s*<<\s*(.+)\s*<<\s*std::endl;$", stripped)
+            if cout_m:
+                parts = self._split_top_level(cout_m.group(1), "<<")
+                conv_parts = [self._convert_expr(p) for p in parts]
+                out.append(f"{indent}print({', '.join(conv_parts)});")
+                idx += 1
+                continue
+
+            if stripped == "std::cin.get();":
+                out.append(f"{indent}input();")
+                idx += 1
+                continue
+
+            fin_m = re.match(r"^sclt_input\((.*)\);$", stripped)
+            if fin_m:
+                arg = self._convert_expr(fin_m.group(1))
+                out.append(f"{indent}input({arg});")
+                idx += 1
+                continue
+
+            cin_decl_m = re.match(r"^std::string\s+([A-Za-z_][A-Za-z0-9_]*);$", stripped)
+            if (
+                cin_decl_m
+                and idx + 1 < len(lines)
+                and lines[idx + 1].strip() == f"std::cin >> {cin_decl_m.group(1)};"
+            ):
+                out.append(f"{indent}input({cin_decl_m.group(1)});")
+                idx += 2
+                continue
+
+            cin_m = re.match(r"^std::cin\s*>>\s*([A-Za-z_][A-Za-z0-9_]*);$", stripped)
+            if cin_m:
+                out.append(f"{indent}input({cin_m.group(1)});")
+                idx += 1
+                continue
+
+            for_range_m = re.match(
+                r"^for\s*\(\s*int\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+?)\s*;\s*\1\s*([<>])\s*(.+?)\s*;\s*(?:\+\+\1|\1\s*\+=\s*(.+?))\s*\)\s*\{$",
+                stripped,
+            )
+            if for_range_m:
+                loop_var = for_range_m.group(1)
+                start_val = self._convert_expr(for_range_m.group(2))
+                stop_val = self._convert_expr(for_range_m.group(4))
+                step_val = self._convert_expr(for_range_m.group(5)) if for_range_m.group(5) else None
+
+                if step_val:
+                    range_str = f"range({start_val}, {stop_val}, {step_val})"
+                elif start_val == "0":
+                    range_str = f"range({stop_val})"
+                else:
+                    range_str = f"range({start_val}, {stop_val})"
+
+                body_lines, next_idx = self._extract_brace_block(lines, idx)
+                out.append(f"{indent}for {loop_var} in {range_str}:")
+                inner = self._decompile_statements(body_lines, indent_level + 1)
+                out.extend(inner if inner else [f"{indent}    continue;"])
+                idx = next_idx
+                continue
+
+            for_each_m = re.match(
+                r"^for\s*\(\s*(?:const\s+)?auto&?\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*(.+?)\s*\)\s*\{$",
+                stripped,
+            )
+            if for_each_m:
+                loop_var = for_each_m.group(1)
+                iter_expr = self._convert_expr(for_each_m.group(2))
+                body_lines, next_idx = self._extract_brace_block(lines, idx)
+                out.append(f"{indent}for {loop_var} in {iter_expr}:")
+                inner = self._decompile_statements(body_lines, indent_level + 1)
+                out.extend(inner if inner else [f"{indent}    continue;"])
+                idx = next_idx
+                continue
+
+            while_m = re.match(r"^while\s*\((.+)\)\s*\{$", stripped)
+            if while_m:
+                cond_inner = self._strip_outer_parens(while_m.group(1))
+                cond = self._convert_logical_ops(self._convert_expr(cond_inner))
+                body_lines, next_idx = self._extract_brace_block(lines, idx)
+                out.append(f"{indent}while {cond}:")
+                inner = self._decompile_statements(body_lines, indent_level + 1)
+                out.extend(inner if inner else [f"{indent}    continue;"])
+                idx = next_idx
+                continue
+
+            if_m = re.match(r"^if\s*\((.+)\)\s*\{$", stripped)
+            if if_m:
+                cond_raw = self._strip_outer_parens(if_m.group(1))
+                body_lines, next_idx = self._extract_brace_block(lines, idx)
+
+                call_ac_m = re.match(r"^([A-Za-z0-9_]+)\s*\((.*)\)$", cond_raw)
+                if call_ac_m and call_ac_m.group(1) in self.ac_names:
+                    ac_name = self._restore_ident(call_ac_m.group(1))
+                    args_raw = call_ac_m.group(2).strip()
+                    args = (
+                        [self._convert_expr(a) for a in self._split_top_level(args_raw, ",")]
+                        if args_raw
+                        else []
+                    )
+                    out.append(f"{indent}call {ac_name}({', '.join(args)}):")
+                else:
+                    cond = self._convert_logical_ops(self._convert_expr(cond_raw))
+                    out.append(f"{indent}if {cond}:")
+
+                inner = self._decompile_statements(body_lines, indent_level + 1)
+                out.extend(inner if inner else [f"{indent}    continue;"])
+                idx = next_idx
+
+                while idx < len(lines):
+                    next_st = lines[idx].strip()
+                    elif_m = re.match(r"^else\s+if\s*\((.+)\)\s*\{$", next_st)
+                    if elif_m:
+                        elif_cond_raw = self._strip_outer_parens(elif_m.group(1))
+                        elif_cond = self._convert_logical_ops(self._convert_expr(elif_cond_raw))
+                        elif_lines, after_elif = self._extract_brace_block(lines, idx)
+                        out.append(f"{indent}elif {elif_cond}:")
+                        elif_inner = self._decompile_statements(elif_lines, indent_level + 1)
+                        out.extend(elif_inner if elif_inner else [f"{indent}    continue;"])
+                        idx = after_elif
+                    else:
+                        break
+
+                if idx < len(lines) and lines[idx].strip() == "else {":
+                    else_lines, after_else = self._extract_brace_block(lines, idx)
+                    out.append(f"{indent}else:")
+                    else_inner = self._decompile_statements(else_lines, indent_level + 1)
+                    out.extend(else_inner if else_inner else [f"{indent}    continue;"])
+                    idx = after_else
+                continue
+
+            typed_assign_m = re.match(
+                r"^(?:int|double|float|bool|auto|std::string|Vec2|Vec3|std::vector<[^>]+>|[A-Za-z_][A-Za-z0-9_:<>]*\*?)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+);$",
+                stripped,
+            )
+            if typed_assign_m:
+                var_name = typed_assign_m.group(1)
+                rhs = self._convert_expr(typed_assign_m.group(2))
+                out.append(f"{indent}{var_name} = {rhs};")
+                idx += 1
+                continue
+
+            aug_m = re.match(
+                r"^([A-Za-z_][A-Za-z0-9_.\[\]]*)\s*(\+=|-=|\*=|/=|%=|&=|\|=|\^=|<<=|>>=)\s*(.+);$",
+                stripped,
+            )
+            if aug_m:
+                lhs = self._convert_expr(aug_m.group(1))
+                op = aug_m.group(2)
+                rhs = self._convert_expr(aug_m.group(3))
+                out.append(f"{indent}{lhs} {op} {rhs};")
+                idx += 1
+                continue
+
+            assign_m = re.match(r"^([A-Za-z_][A-Za-z0-9_.\[\]]*)\s*=\s*(.+);$", stripped)
+            if assign_m:
+                lhs = self._convert_expr(assign_m.group(1))
+                rhs = self._convert_expr(assign_m.group(2))
+                out.append(f"{indent}{lhs} = {rhs};")
+                idx += 1
+                continue
+
+            call_m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\);$", stripped)
+            if call_m:
+                fn_ident = call_m.group(1)
+                fn_raw = HELPER_FN_MAP.get(fn_ident, self._restore_ident(fn_ident))
+                args_raw = call_m.group(2).strip()
+                args = (
+                    [self._convert_expr(a) for a in self._split_top_level(args_raw, ",")]
+                    if args_raw
+                    else []
+                )
+                if fn_ident in self.af_names:
+                    out.append(f"{indent}call afunc {fn_raw}({', '.join(args)});")
+                else:
+                    out.append(f"{indent}{fn_raw}({', '.join(args)});")
+                idx += 1
+                continue
+
+            out.append(f"{indent}{stripped}")
+            idx += 1
+
+        return out
+
+    def decompile(self, cpp_source: str) -> str:
+        self.af_names = set()
+        self.ac_names = set()
+        self.user_func_names = set()
+        self.imported_symbols = set()
+        self.imported_modules = set()
+        self.ident_to_raw = {}
+        self.marked_imports = []
+        self.extra_includes = []
+
+        raw_lines = cpp_source.splitlines()
+
+        # Первый проход: собираем все импортированные модули и символы до разбора функций,
+        # чтобы не дублировать их определения в декомпилированном SCLT-файле.
+        for line in raw_lines:
+            st = line.strip()
+            imp_m = re.match(r"^//\s*\[SCLT_IMPORT:\s*(.+?)\s*\]$", st)
+            if imp_m:
+                mod_name = imp_m.group(1)
+                self.imported_modules.add(mod_name)
+                stmt = f"import {mod_name};"
+                if stmt not in self.marked_imports:
+                    self.marked_imports.append(stmt)
+                self.imported_symbols.update(self._collect_module_symbols(mod_name))
+                continue
+
+            from_m = re.match(r"^//\s*\[SCLT_FROM:\s*(.+?)\s*\|\s*(.+?)\s*\]$", st)
+            if from_m:
+                mod_name = from_m.group(1)
+                items_str = from_m.group(2)
+                self.imported_modules.add(mod_name)
+                stmt = f"from {mod_name} import {items_str};"
+                if stmt not in self.marked_imports:
+                    self.marked_imports.append(stmt)
+                for raw_sym in items_str.split(","):
+                    sym = raw_sym.strip()
+                    if sym:
+                        self.imported_symbols.add(sym)
+                        self.imported_symbols.add(_sanitize_ident(sym))
+                self.imported_symbols.update(self._collect_module_symbols(mod_name))
+
+        std_helpers = {
+            "<iostream>",
+            "<string>",
+            "<string_view>",
+            "<cmath>",
+            "<numeric>",
+            "<algorithm>",
+            "<vector>",
+            "<array>",
+            "<fstream>",
+            "<sstream>",
+            "<filesystem>",
+        }
+
+        idx = 0
+        dsl_consts: List[str] = []
+        dsl_defs: List[str] = []
+        seen_defs: Set[str] = set()
+        seen_consts: Set[str] = set()
+        main_body: List[str] = []
+
+        while idx < len(raw_lines):
+            stripped = raw_lines[idx].strip()
+
+            if not stripped:
+                idx += 1
+                continue
+
+            if stripped.startswith(("// [SCLT_IMPORT:", "// [SCLT_FROM:")):
+                idx += 1
+                continue
+
+            inc_m = re.match(r'^#include\s+([<"][^>"]+[>"])$', stripped)
+            if inc_m:
+                inc_target = inc_m.group(1)
+                if not self.marked_imports and inc_target not in std_helpers:
+                    clean_name = inc_target.strip('<>"')
+                    if inc_target.startswith('"'):
+                        clean_name = Path(clean_name).stem
+                    if clean_name not in self.extra_includes:
+                        self.extra_includes.append(clean_name)
+                idx += 1
+                continue
+
+            if stripped in ("struct Vec2 {", "struct Vec3 {"):
+                _, idx = self._extract_brace_block(raw_lines, idx)
+                continue
+
+            if any(stripped.startswith(pref) for pref in HELPER_DEFS_PREFIXES):
+                _, idx = self._extract_brace_block(raw_lines, idx)
+                continue
+
+            if stripped.startswith("template <"):
+                if idx + 1 < len(raw_lines) and raw_lines[idx + 1].strip().startswith("inline bool sclt_contains"):
+                    _, idx = self._extract_brace_block(raw_lines, idx + 1)
+                    continue
+                if idx + 1 < len(raw_lines) and raw_lines[idx + 1].strip().startswith("inline void sclt_write"):
+                    _, idx = self._extract_brace_block(raw_lines, idx + 1)
+                    continue
+                idx += 1
+                if idx >= len(raw_lines):
+                    break
+                stripped = raw_lines[idx].strip()
+
+            top_const_m = re.match(
+                r"^constexpr\s+(?:std::string_view|auto|int|double|float|bool|[A-Za-z_][A-Za-z0-9_:<>]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+);$",
+                stripped,
+            )
+            if top_const_m:
+                c_name = top_const_m.group(1)
+                if c_name not in self.imported_symbols and c_name not in seen_consts:
+                    seen_consts.add(c_name)
+                    rhs = self._convert_expr(top_const_m.group(2))
+                    dsl_consts.append(f"const {c_name} = {rhs};")
+                idx += 1
+                continue
+
+            fn_m = re.match(r"^(void|bool|auto)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)\s*\{$", stripped)
+            if fn_m:
+                ret_type = fn_m.group(1)
+                fn_ident = fn_m.group(2)
+                fn_args_raw = fn_m.group(3)
+                body_lines, next_idx = self._extract_brace_block(raw_lines, idx)
+
+                if fn_ident == "main":
+                    main_body = self._decompile_statements(body_lines, indent_level=0)
+                    idx = next_idx
+                    continue
+
+                is_ac = ret_type == "bool" and any(
+                    ("[AI_TASK: aclass " in bl or "[AI_TASK: AC " in bl) for bl in body_lines
+                )
+                is_af = ret_type == "void" and any("[AI_TASK: [" in bl for bl in body_lines)
+
+                raw_ac_name = fn_ident
+                if is_ac:
+                    self.ac_names.add(fn_ident)
+                    for bl in body_lines:
+                        ac_raw_m = re.search(r"//\s*\[AI_TASK:\s*(?:aclass|AC)\s+([A-Za-z0-9_-]+)\s*[-—]", bl)
+                        if ac_raw_m:
+                            raw_ac_name = ac_raw_m.group(1)
+                            break
+                    self.ident_to_raw[fn_ident] = raw_ac_name
+                elif is_af:
+                    self.af_names.add(fn_ident)
+                else:
+                    self.user_func_names.add(fn_ident)
+
+                # Пропускаем импортированные символы и дубликаты
+                if (
+                    fn_ident in self.imported_symbols
+                    or raw_ac_name in self.imported_symbols
+                    or fn_ident in seen_defs
+                ):
+                    idx = next_idx
+                    continue
+
+                seen_defs.add(fn_ident)
+                params = self._parse_func_params(fn_args_raw, body_lines)
+                param_str = ", ".join(params)
+
+                if is_ac:
+                    dsl_defs.append(f"create aclass {raw_ac_name}({param_str}):")
+                    for bl in body_lines:
+                        step_m = re.search(
+                            r"//\s*\[AI_TASK:\s*(?:aclass|AC)\s+[A-Za-z0-9_-]+\s*[-—]\s*\[([^\]]+)\]\s*(.*?)(?:\s*<([A-Za-z0-9_-]+)>)?\s*\]",
+                            bl,
+                        )
+                        if step_m:
+                            s_key, s_desc, s_var = step_m.group(1), step_m.group(2), step_m.group(3)
+                            if s_var:
+                                dsl_defs.append(f'    "{s_key}" = spec("{s_desc}", {s_var});')
+                            else:
+                                dsl_defs.append(f'    "{s_key}" = spec("{s_desc}");')
+                    dsl_defs.append("")
+                elif is_af:
+                    dsl_defs.append(f"create afunc {fn_ident}({param_str}):")
+                    inner = self._decompile_statements(body_lines, indent_level=1)
+                    dsl_defs.extend(inner)
+                    dsl_defs.append("")
+                else:
+                    dsl_defs.append(f"def {fn_ident}({param_str}):")
+                    inner = self._decompile_statements(body_lines, indent_level=1)
+                    dsl_defs.extend(inner)
+                    dsl_defs.append("")
+
+                idx = next_idx
+                continue
+
+            if stripped == "int main() {":
+                body_lines, next_idx = self._extract_brace_block(raw_lines, idx)
+                main_body = self._decompile_statements(body_lines, indent_level=0)
+                idx = next_idx
+                continue
+
+            idx += 1
+
+        result_lines: List[str] = []
+        if self.marked_imports:
+            result_lines.extend(self.marked_imports)
+            result_lines.append("")
+        elif self.extra_includes:
+            for inc in self.extra_includes:
+                result_lines.append(f"import {inc};")
+            result_lines.append("")
+
+        if dsl_consts:
+            result_lines.extend(dsl_consts)
+            result_lines.append("")
+
+        result_lines.extend(dsl_defs)
+        result_lines.extend(main_body)
+
+        while result_lines and not result_lines[-1].strip():
+            result_lines.pop()
+
+        return "\n".join(result_lines)
+
+
+def main() -> None:
+    lang = normalize_lang(sys.argv[3] if len(sys.argv) > 3 else "eng")
+    if len(sys.argv) < 2:
+        print(msg(lang, "decomp_usage"))
+        sys.exit(1)
+
+    in_path = sys.argv[1]
+    out_path = sys.argv[2] if len(sys.argv) > 2 else in_path
+
+    with open(in_path, "r", encoding="utf-8") as f:
+        cpp_src = f.read()
+
+    decompiler = SCLTDecompiler(lang=lang)
+    dsl_code = decompiler.decompile(cpp_src)
+
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write(dsl_code + "\n")
+    print(msg(lang, "decomp_done", out_path=out_path))
+
+
+if __name__ == "__main__":
+    main()

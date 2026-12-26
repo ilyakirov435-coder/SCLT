@@ -1,0 +1,461 @@
+from __future__ import annotations
+
+import ctypes
+import sys
+import tkinter as tk
+import tkinter.font as tkfont
+
+if sys.platform == "win32":
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    except Exception:
+        try:
+            ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
+
+EDITOR_THEMES = {
+    "light": {
+        "bg": "#ffffff",
+        "fg": "#383a42",
+        "insert": "#1e1e1e",
+        "select": "#dbeafe",
+        "select_fg": "#1e1e1e",
+        "cur_line": "#f8f9fa",
+        "err_bg": "#ffeef0",
+        "gutter_bg": "#ffffff",
+        "gutter_fg": "#b8bcc4",
+        "gutter_active": "#6b7280",
+        "scroll_track": "#ffffff",
+        "scroll_thumb": "#e2e4e9",
+        "scroll_hover": "#c5c9d2",
+    },
+    "dark": {
+        "bg": "#1c1c1c",
+        "fg": "#d4d4d4",
+        "insert": "#f3f4f6",
+        "select": "#2c3645",
+        "select_fg": "#ffffff",
+        "cur_line": "#222222",
+        "err_bg": "#381c20",
+        "gutter_bg": "#1c1c1c",
+        "gutter_fg": "#555555",
+        "gutter_active": "#9ca3af",
+        "scroll_track": "#1c1c1c",
+        "scroll_thumb": "#333333",
+        "scroll_hover": "#4b4b4b",
+    },
+}
+
+FONT_CANDIDATES = ("Cascadia Code", "JetBrains Mono", "Consolas", "Courier New")
+FONT_SIZE = 9
+INDENT = "    "
+CTRL_MAP = {
+    "a": "select_all", "ф": "select_all",
+    "c": "<<Copy>>", "с": "<<Copy>>",
+    "v": "<<Paste>>", "м": "<<Paste>>",
+    "x": "<<Cut>>", "ч": "<<Cut>>",
+    "z": "undo", "я": "undo",
+    "y": "redo", "н": "redo",
+}
+
+
+class SlimScrollbar(tk.Canvas):
+    def __init__(self, master, orient: str = "vertical", command=None, thickness: int = 7) -> None:
+        self._orient = orient
+        self._command = command
+        self._first = 0.0
+        self._last = 1.0
+        self._dragging = False
+        self._drag_offset = 0.0
+        self._hover = False
+        self._thumb_color = EDITOR_THEMES["light"]["scroll_thumb"]
+        self._hover_color = EDITOR_THEMES["light"]["scroll_hover"]
+        kw = {"width": thickness} if orient == "vertical" else {"height": thickness}
+        super().__init__(
+            master,
+            bg=EDITOR_THEMES["light"]["scroll_track"],
+            highlightthickness=0,
+            bd=0,
+            **kw,
+        )
+        self.bind("<Configure>", lambda _e: self._draw())
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<ButtonPress-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    def apply_colors(self, track: str, thumb: str, hover: str) -> None:
+        self._thumb_color = thumb
+        self._hover_color = hover
+        self.configure(bg=track)
+        self._draw()
+
+    def set(self, first: str | float, last: str | float) -> None:
+        self._first = float(first)
+        self._last = float(last)
+        self._draw()
+
+    def _thumb_coords(self):
+        w = self.winfo_width()
+        h = self.winfo_height()
+        pad = 2
+        if self._orient == "vertical":
+            span = max(1, h - pad * 2)
+            t_len = max(24, int(span * (self._last - self._first)))
+            if t_len >= span:
+                return None
+            max_pos = span - t_len
+            frac = self._first / max(1e-9, 1.0 - (self._last - self._first))
+            y1 = pad + int(max_pos * min(1.0, max(0.0, frac)))
+            return (2, y1, w - 2, y1 + t_len)
+        else:
+            span = max(1, w - pad * 2)
+            t_len = max(24, int(span * (self._last - self._first)))
+            if t_len >= span:
+                return None
+            max_pos = span - t_len
+            frac = self._first / max(1e-9, 1.0 - (self._last - self._first))
+            x1 = pad + int(max_pos * min(1.0, max(0.0, frac)))
+            return (x1, 2, x1 + t_len, h - 2)
+
+    def _draw(self) -> None:
+        self.delete("all")
+        coords = self._thumb_coords()
+        if coords is None:
+            return
+        x1, y1, x2, y2 = coords
+        color = self._hover_color if (self._hover or self._dragging) else self._thumb_color
+        self.create_rectangle(x1, y1, x2, y2, fill=color, outline="")
+
+    def _on_enter(self, _e) -> None:
+        self._hover = True
+        self._draw()
+
+    def _on_leave(self, _e) -> None:
+        self._hover = False
+        self._draw()
+
+    def _on_press(self, event) -> None:
+        coords = self._thumb_coords()
+        if coords is None or self._command is None:
+            return
+        x1, y1, x2, y2 = coords
+        if self._orient == "vertical":
+            if y1 <= event.y <= y2:
+                self._dragging = True
+                self._drag_offset = event.y - y1
+            else:
+                self._command("moveto", max(0.0, min(1.0, event.y / max(1, self.winfo_height()))))
+        else:
+            if x1 <= event.x <= x2:
+                self._dragging = True
+                self._drag_offset = event.x - x1
+            else:
+                self._command("moveto", max(0.0, min(1.0, event.x / max(1, self.winfo_width()))))
+        self._draw()
+
+    def _on_drag(self, event) -> None:
+        if not self._dragging or self._command is None:
+            return
+        coords = self._thumb_coords()
+        if coords is None:
+            return
+        x1, y1, x2, y2 = coords
+        if self._orient == "vertical":
+            span = max(1, self.winfo_height() - 4 - (y2 - y1))
+            pos = max(0, min(span, event.y - 2 - self._drag_offset))
+            frac = (pos / span) * (1.0 - (self._last - self._first))
+        else:
+            span = max(1, self.winfo_width() - 4 - (x2 - x1))
+            pos = max(0, min(span, event.x - 2 - self._drag_offset))
+            frac = (pos / span) * (1.0 - (self._last - self._first))
+        self._command("moveto", max(0.0, min(1.0, frac)))
+
+    def _on_release(self, _e) -> None:
+        self._dragging = False
+        self._draw()
+
+
+def pick_mono_font(size: int) -> tkfont.Font:
+    available = {f.lower(): f for f in tkfont.families()}
+    for name in FONT_CANDIDATES:
+        if name.lower() in available:
+            return tkfont.Font(family=available[name.lower()], size=size)
+    return tkfont.Font(family="Courier New", size=size)
+
+
+class CodeEditor(tk.Frame):
+    def __init__(self, master, theme: str = "light") -> None:
+        self._theme_name = theme
+        t = EDITOR_THEMES[theme]
+        super().__init__(master, bg=t["bg"])
+        self.font = pick_mono_font(FONT_SIZE)
+        self._gutter = tk.Canvas(self, width=48, bg=t["gutter_bg"], highlightthickness=0, bd=0)
+        self.text = tk.Text(
+            self,
+            bg=t["bg"],
+            fg=t["fg"],
+            insertbackground=t["insert"],
+            insertwidth=2,
+            selectbackground=t["select"],
+            selectforeground=t["select_fg"],
+            inactiveselectbackground=t["select"],
+            font=self.font,
+            spacing1=3,
+            spacing3=3,
+            undo=True,
+            maxundo=-1,
+            autoseparators=True,
+            wrap="none",
+            relief="flat",
+            padx=10,
+            pady=14,
+            borderwidth=0,
+            highlightthickness=0,
+            tabs=(self.font.measure(INDENT),),
+        )
+        self._ys = SlimScrollbar(self, orient="vertical", command=self._on_yscroll, thickness=7)
+        self._xs = SlimScrollbar(self, orient="horizontal", command=self.text.xview, thickness=7)
+        self.text.configure(yscrollcommand=self._on_text_yview, xscrollcommand=self._xs.set)
+        self._gutter.grid(row=0, column=0, sticky="ns")
+        self.text.grid(row=0, column=1, sticky="nsew")
+        self._ys.grid(row=0, column=2, sticky="ns")
+        self._xs.grid(row=1, column=0, columnspan=2, sticky="ew")
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(1, weight=1)
+
+        self.text.tag_configure("cur_line", background=t["cur_line"])
+        self.text.tag_configure("err_line", background=t["err_bg"])
+        self.text.tag_lower("cur_line")
+
+        self._dirty = False
+        self._listener = None
+        self.text.bind("<Tab>", self._on_tab)
+        self.text.bind("<Shift-Tab>", self._on_shift_tab)
+        self.text.bind("<ISO_Left_Tab>", self._on_shift_tab)
+        self.text.bind("<Return>", self._on_return)
+        self.text.bind("<BackSpace>", self._on_backspace)
+        self.text.bind("<Control-KeyPress>", self._on_ctrl)
+        self.text.bind("<<Modified>>", self._on_modified)
+        self.text.bind("<KeyRelease>", self._on_cursor_move)
+        self.text.bind("<ButtonRelease-1>", self._on_cursor_move)
+        self.text.bind("<FocusIn>", self._on_cursor_move)
+        self.text.bind("<Configure>", lambda _e: self._redraw_gutter())
+        self.text.bind("<MouseWheel>", lambda _e: self.after_idle(self._redraw_gutter))
+        self.apply_theme(theme)
+        self.after_idle(self._on_cursor_move)
+
+    def apply_theme(self, theme: str) -> None:
+        self._theme_name = theme
+        t = EDITOR_THEMES[theme]
+        self.configure(bg=t["bg"])
+        self._gutter.configure(bg=t["gutter_bg"])
+        self.text.configure(
+            bg=t["bg"],
+            fg=t["fg"],
+            insertbackground=t["insert"],
+            selectbackground=t["select"],
+            selectforeground=t["select_fg"],
+            inactiveselectbackground=t["select"],
+        )
+        self.text.tag_configure("cur_line", background=t["cur_line"])
+        self.text.tag_configure("err_line", background=t["err_bg"])
+        self._ys.apply_colors(t["scroll_track"], t["scroll_thumb"], t["scroll_hover"])
+        self._xs.apply_colors(t["scroll_track"], t["scroll_thumb"], t["scroll_hover"])
+        self._redraw_gutter()
+
+    def _on_yscroll(self, *args) -> None:
+        self.text.yview(*args)
+        self._redraw_gutter()
+
+    def _on_text_yview(self, first: str, last: str) -> None:
+        self._ys.set(first, last)
+        self._redraw_gutter()
+
+    def _highlight_current_line(self) -> None:
+        self.text.tag_remove("cur_line", "1.0", "end")
+        if not self.text.tag_ranges("sel"):
+            self.text.tag_add("cur_line", "insert linestart", "insert lineend+1c")
+
+    def _redraw_gutter(self) -> None:
+        self._gutter.delete("all")
+        t = EDITOR_THEMES[self._theme_name]
+        width = self._gutter.winfo_width()
+        cur_line = self.text.index("insert").split(".")[0]
+        i = self.text.index("@0,0")
+        while True:
+            dline = self.text.dlineinfo(i)
+            if dline is None:
+                break
+            y = dline[1] + 3
+            linenum = str(i).split(".")[0]
+            is_cur = linenum == cur_line
+            self._gutter.create_text(
+                width - 10,
+                y,
+                anchor="ne",
+                text=linenum,
+                font=self.font,
+                fill=t["gutter_active"] if is_cur else t["gutter_fg"],
+            )
+            i = self.text.index(f"{i}+1line")
+        total_lines = int(self.text.index("end-1c").split(".")[0])
+        digits = max(2, len(str(total_lines)))
+        needed_w = self.font.measure("9" * digits) + 26
+        if needed_w != width:
+            self._gutter.configure(width=needed_w)
+
+    def _on_cursor_move(self, _event=None) -> None:
+        self._highlight_current_line()
+        self._redraw_gutter()
+        self._notify()
+
+    def get_cursor_pos(self) -> tuple[str, str]:
+        pos = self.text.index("insert")
+        line, col = pos.split(".")
+        return line, col
+
+    def set_listener(self, fn) -> None:
+        self._listener = fn
+
+    def is_dirty(self) -> bool:
+        return self._dirty
+
+    def mark_clean(self) -> None:
+        self._dirty = False
+        self.text.edit_modified(False)
+
+    def get_text(self) -> str:
+        return self.text.get("1.0", "end-1c")
+
+    def set_text(self, content: str) -> None:
+        self.text.delete("1.0", "end")
+        self.text.insert("1.0", content)
+        self.text.mark_set("insert", "1.0")
+        self.text.see("1.0")
+        self.text.edit_reset()
+        self.text.edit_modified(False)
+        self._dirty = False
+        self.clear_error()
+        self._on_cursor_move()
+
+    def show_error(self, line: int) -> None:
+        self.clear_error()
+        try:
+            self.text.tag_add("err_line", f"{line}.0", f"{line}.end+1c")
+            self.text.see(f"{line}.0")
+            self._redraw_gutter()
+        except tk.TclError:
+            pass
+
+    def clear_error(self) -> None:
+        self.text.tag_remove("err_line", "1.0", "end")
+
+    def focus_text(self) -> None:
+        self.text.focus_set()
+
+    def _notify(self) -> None:
+        if self._listener is not None:
+            self._listener()
+
+    def _on_modified(self, _event) -> None:
+        if self.text.edit_modified():
+            self.text.edit_modified(False)
+            self._dirty = True
+            self.clear_error()
+            self._on_cursor_move()
+
+    def _delete_selection(self) -> None:
+        try:
+            self.text.delete("sel.first", "sel.last")
+        except tk.TclError:
+            pass
+
+    def _on_tab(self, _event):
+        try:
+            if self.text.tag_ranges("sel"):
+                start = int(self.text.index("sel.first").split(".")[0])
+                end_idx = self.text.index("sel.last")
+                end = int(end_idx.split(".")[0])
+                if end_idx.endswith(".0") and end > start:
+                    end -= 1
+                for ln in range(start, end + 1):
+                    self.text.insert(f"{ln}.0", INDENT)
+                self._on_cursor_move()
+                return "break"
+        except tk.TclError:
+            pass
+        self._delete_selection()
+        self.text.insert("insert", INDENT)
+        self.text.see("insert")
+        self._on_cursor_move()
+        return "break"
+
+    def _on_shift_tab(self, _event):
+        try:
+            if self.text.tag_ranges("sel"):
+                start = int(self.text.index("sel.first").split(".")[0])
+                end_idx = self.text.index("sel.last")
+                end = int(end_idx.split(".")[0])
+                if end_idx.endswith(".0") and end > start:
+                    end -= 1
+                lines = range(start, end + 1)
+            else:
+                lines = [int(self.text.index("insert").split(".")[0])]
+            for ln in lines:
+                line_text = self.text.get(f"{ln}.0", f"{ln}.4")
+                spaces = len(line_text) - len(line_text.lstrip(" "))
+                if spaces > 0:
+                    self.text.delete(f"{ln}.0", f"{ln}.{spaces}")
+            self._on_cursor_move()
+        except tk.TclError:
+            pass
+        return "break"
+
+    def _on_return(self, _event):
+        line = self.text.get("insert linestart", "insert")
+        spaces = len(line) - len(line.lstrip(" "))
+        if line.rstrip().endswith((":", "{")):
+            spaces += 4
+        self._delete_selection()
+        self.text.insert("insert", "\n" + " " * spaces)
+        self.text.see("insert")
+        self._on_cursor_move()
+        return "break"
+
+    def _on_backspace(self, _event):
+        try:
+            if self.text.tag_ranges("sel"):
+                return None
+        except tk.TclError:
+            pass
+        before = self.text.get("insert linestart", "insert")
+        if before and before.strip() == "" and len(before) % 4 == 0:
+            self.text.delete("insert-4c", "insert")
+            self._on_cursor_move()
+            return "break"
+        return None
+
+    def _on_ctrl(self, event):
+        action = CTRL_MAP.get(event.keysym.lower())
+        if action is None:
+            return None
+        if action == "select_all":
+            self.text.tag_add("sel", "1.0", "end-1c")
+            self.text.mark_set("insert", "end-1c")
+        elif action == "undo":
+            try:
+                self.text.edit_undo()
+            except tk.TclError:
+                pass
+        elif action == "redo":
+            try:
+                self.text.edit_redo()
+            except tk.TclError:
+                pass
+        else:
+            self.text.event_generate(action)
+        self._on_cursor_move()
+        return "break"

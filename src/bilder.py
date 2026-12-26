@@ -1,0 +1,576 @@
+from __future__ import annotations
+
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import zipfile
+
+ROOT = Path(__file__).resolve().parent
+APP_NAME = "SCLT"
+APP_VERSION = "1.0.0"
+
+ENTRY_FILE = ROOT / "main.py"
+ICON_FILE = ROOT / "icon.ico"
+LANGS_DIR = ROOT / "langs"
+IDE_DIR = ROOT / "ide"
+TOTAL_DIR = ROOT / "total"
+EXTENSION_DIR = ROOT / "extension"
+CONFIG_FILE = IDE_DIR / "config.txt"
+COMPILERS_FILE = IDE_DIR / "compilers.txt"
+
+WORK_DIR = ROOT / "_build_tmp"
+BUNDLE_DIR = WORK_DIR / "bundle"
+PAYLOAD_ZIP = WORK_DIR / "payload.zip"
+INSTALLER_SCRIPT = WORK_DIR / "installer_gui.py"
+FINAL_INSTALLER = ROOT / f"{APP_NAME}_Setup.exe"
+
+DEFAULT_CONFIG_TEXT = "cpp = genCpp\nLANG: eng\n"
+
+
+def ensure_pyinstaller() -> None:
+    try:
+        import PyInstaller  # noqa: F401
+    except ImportError:
+        print("Installing PyInstaller...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "pyinstaller"])
+
+
+def collect_lang_hidden_imports() -> list[str]:
+    imports: list[str] = []
+    if not LANGS_DIR.exists():
+        return imports
+
+    for pkg_dir in sorted(LANGS_DIR.iterdir()):
+        if not pkg_dir.is_dir() or pkg_dir.name.startswith(("__", ".")):
+            continue
+        pkg_name = pkg_dir.name
+        imports.append(f"langs.{pkg_name}")
+        for py_file in sorted(pkg_dir.rglob("*.py")):
+            if py_file.name == "__init__.py":
+                rel_pkg = py_file.parent.relative_to(LANGS_DIR)
+                mod_name = "langs." + ".".join(rel_pkg.parts)
+            else:
+                rel_mod = py_file.with_suffix("").relative_to(LANGS_DIR)
+                mod_name = "langs." + ".".join(rel_mod.parts)
+            if mod_name not in imports:
+                imports.append(mod_name)
+    return imports
+
+
+def ensure_source_ide_config() -> Path:
+    IDE_DIR.mkdir(parents=True, exist_ok=True)
+    if not CONFIG_FILE.exists():
+        CONFIG_FILE.write_text(DEFAULT_CONFIG_TEXT, encoding="utf-8")
+    return CONFIG_FILE
+
+
+def prepare_bundle_files(target_dir: Path) -> None:
+    src_cfg = ensure_source_ide_config()
+
+    # 1. Папка total
+    dst_total = target_dir / "total"
+    dst_total.mkdir(parents=True, exist_ok=True)
+    if TOTAL_DIR.is_dir():
+        for item in TOTAL_DIR.iterdir():
+            if item.name.startswith(("_analysis_", "_run_temp")):
+                continue
+            dst_item = dst_total / item.name
+            if item.is_dir():
+                if not dst_item.exists():
+                    shutil.copytree(item, dst_item)
+            elif not dst_item.exists():
+                shutil.copy2(item, dst_item)
+
+    # 2. Папка extension
+    dst_ext = target_dir / "extension"
+    dst_ext.mkdir(parents=True, exist_ok=True)
+    if EXTENSION_DIR.is_dir():
+        for item in EXTENSION_DIR.iterdir():
+            if item.name == "__pycache__":
+                continue
+            dst_item = dst_ext / item.name
+            if item.is_dir():
+                if dst_item.exists():
+                    shutil.rmtree(dst_item, ignore_errors=True)
+                shutil.copytree(
+                    item,
+                    dst_item,
+                    ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+                )
+            else:
+                shutil.copy2(item, dst_item)
+
+    # 3. Конфиги IDE (ide/config.txt и ide/compilers.txt)
+    dst_ide = target_dir / "ide"
+    dst_ide.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src_cfg, dst_ide / "config.txt")
+    shutil.copy2(src_cfg, target_dir / "config.txt")
+
+    dst_compilers = dst_ide / "compilers.txt"
+    if COMPILERS_FILE.is_file():
+        shutil.copy2(COMPILERS_FILE, dst_compilers)
+    elif not dst_compilers.exists():
+        dst_compilers.write_text("", encoding="utf-8")
+
+    # 4. Внешняя папка langs/
+    if LANGS_DIR.is_dir():
+        dst_langs = target_dir / "langs"
+        if dst_langs.exists():
+            shutil.rmtree(dst_langs, ignore_errors=True)
+        shutil.copytree(
+            LANGS_DIR,
+            dst_langs,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
+        )
+
+    # 5. Иконка
+    if ICON_FILE.is_file():
+        shutil.copy2(ICON_FILE, target_dir / "icon.ico")
+
+
+def pack_payload_zip(bundle_dir: Path, zip_path: Path) -> None:
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for file_path in sorted(bundle_dir.rglob("*")):
+            if file_path.is_file():
+                arcname = file_path.relative_to(bundle_dir).as_posix()
+                zf.write(file_path, arcname)
+
+
+def write_installer_script(script_path: Path) -> None:
+    code = f'''from __future__ import annotations
+
+import ctypes
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import zipfile
+
+APP_NAME = "{APP_NAME}"
+APP_VERSION = "{APP_VERSION}"
+
+
+def _get_payload_path() -> Path:
+    if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+        return Path(getattr(sys, "_MEIPASS")) / "payload.zip"
+    return Path(__file__).resolve().parent / "payload.zip"
+
+
+def _enable_dpi() -> None:
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+            except Exception:
+                pass
+
+
+def _default_install_dir() -> Path:
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        return Path(local_app) / "Programs" / APP_NAME
+    return Path.home() / APP_NAME
+
+
+def _create_shortcut_windows(target_exe: Path, shortcut_path: Path, work_dir: Path, icon_path: Path | None) -> None:
+    shortcut_path.parent.mkdir(parents=True, exist_ok=True)
+    icon_loc = str(icon_path) if (icon_path and icon_path.exists()) else str(target_exe)
+    ps_cmd = (
+        f'$ws = New-Object -ComObject WScript.Shell; '
+        f'$s = $ws.CreateShortcut("{{shortcut_path}}"); '
+        f'$s.TargetPath = "{{target_exe}}"; '
+        f'$s.WorkingDirectory = "{{work_dir}}"; '
+        f'$s.IconLocation = "{{icon_loc}}"; '
+        f'$s.Save()'
+    )
+    subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+        creationflags=0x08000000,
+        check=False,
+    )
+
+
+class SetupWizard(tk.Tk):
+    def __init__(self) -> None:
+        super().__init__()
+        if sys.platform == "win32":
+            try:
+                dpi = self.winfo_fpixels("1i")
+                if dpi > 0:
+                    self.tk.call("tk", "scaling", dpi / 72.0)
+            except tk.TclError:
+                pass
+
+        self.title(f"{{APP_NAME}} v{{APP_VERSION}} — Установка")
+        self.resizable(False, False)
+        self.configure(bg="#1c1c1c")
+
+        self.dir_var = tk.StringVar(value=str(_default_install_dir()))
+        self.desktop_var = tk.BooleanVar(value=True)
+        self.startmenu_var = tk.BooleanVar(value=True)
+        self.launch_var = tk.BooleanVar(value=True)
+        self._installing = False
+
+        root_frm = tk.Frame(self, bg="#1c1c1c")
+        root_frm.pack(fill="both", expand=True, padx=24, pady=20)
+
+        tk.Label(
+            root_frm,
+            text=f"Установка {{APP_NAME}} {{APP_VERSION}}",
+            font=("Segoe UI", 13, "bold"),
+            bg="#1c1c1c",
+            fg="#f3f4f6",
+            anchor="w",
+        ).pack(fill="x")
+
+        tk.Label(
+            root_frm,
+            text="Будут установлены: SCLT.exe, total, extension, langs и настройки IDE.",
+            font=("Segoe UI", 9),
+            bg="#1c1c1c",
+            fg="#9ca3af",
+            anchor="w",
+            wraplength=500,
+            justify="left",
+        ).pack(fill="x", pady=(4, 14))
+
+        tk.Label(
+            root_frm,
+            text="Папка установки:",
+            font=("Segoe UI", 9),
+            bg="#1c1c1c",
+            fg="#d1d5db",
+            anchor="w",
+        ).pack(fill="x")
+
+        path_row = tk.Frame(root_frm, bg="#1c1c1c")
+        path_row.pack(fill="x", pady=(4, 12))
+
+        self.entry = tk.Entry(
+            path_row,
+            textvariable=self.dir_var,
+            font=("Segoe UI", 9),
+            bg="#262626",
+            fg="#f3f4f6",
+            insertbackground="#f3f4f6",
+            relief="flat",
+            highlightthickness=1,
+            highlightbackground="#333333",
+            highlightcolor="#3b82f6",
+        )
+        self.entry.pack(side="left", fill="x", expand=True, ipady=5, padx=(0, 8))
+
+        self.browse_btn = tk.Button(
+            path_row,
+            text="Обзор...",
+            command=self._browse,
+            font=("Segoe UI", 9),
+            bg="#2a2a2a",
+            fg="#e5e7eb",
+            activebackground="#374151",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=12,
+            pady=4,
+            cursor="hand2",
+        )
+        self.browse_btn.pack(side="right")
+
+        opts = tk.Frame(root_frm, bg="#1c1c1c")
+        opts.pack(fill="x", pady=(0, 14))
+
+        for var, label in (
+            (self.desktop_var, "Создать ярлык на Рабочем столе"),
+            (self.startmenu_var, "Добавить в меню Пуск"),
+            (self.launch_var, "Запустить SCLT после установки"),
+        ):
+            tk.Checkbutton(
+                opts,
+                text=label,
+                variable=var,
+                font=("Segoe UI", 9),
+                bg="#1c1c1c",
+                fg="#d1d5db",
+                selectcolor="#262626",
+                activebackground="#1c1c1c",
+                activeforeground="#ffffff",
+                highlightthickness=0,
+                bd=0,
+            ).pack(anchor="w", pady=1)
+
+        sep = tk.Frame(root_frm, height=1, bg="#2a2a2a")
+        sep.pack(fill="x", pady=(0, 12))
+
+        bottom = tk.Frame(root_frm, bg="#1c1c1c")
+        bottom.pack(fill="x")
+
+        self.status_lbl = tk.Label(
+            bottom,
+            text="Готово к установке",
+            font=("Segoe UI", 8),
+            bg="#1c1c1c",
+            fg="#9ca3af",
+            anchor="w",
+        )
+        self.status_lbl.pack(side="left", fill="x", expand=True)
+
+        self.install_btn = tk.Button(
+            bottom,
+            text="Установить",
+            command=self._start_install,
+            font=("Segoe UI", 9, "bold"),
+            bg="#2563eb",
+            fg="#ffffff",
+            activebackground="#1d4ed8",
+            activeforeground="#ffffff",
+            relief="flat",
+            padx=20,
+            pady=6,
+            cursor="hand2",
+        )
+        self.install_btn.pack(side="right")
+
+        self.update_idletasks()
+        w = max(560, self.winfo_reqwidth())
+        h = max(360, self.winfo_reqheight())
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        self.geometry(f"{{w}}x{{h}}+{{max(0, (sw - w) // 2)}}+{{max(0, (sh - h) // 2)}}")
+
+        if sys.platform == "win32":
+            try:
+                hwnd = ctypes.windll.user32.GetParent(self.winfo_id()) or self.winfo_id()
+                dark = ctypes.c_int(1)
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), 20, ctypes.byref(dark), 4)
+                col = ctypes.c_uint(0x001C1C1C)
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), 35, ctypes.byref(col), 4)
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(ctypes.c_void_p(hwnd), 34, ctypes.byref(col), 4)
+            except Exception:
+                pass
+
+    def _browse(self) -> None:
+        chosen = filedialog.askdirectory(parent=self, initialdir=self.dir_var.get())
+        if chosen:
+            p = Path(chosen)
+            if p.name.lower() != APP_NAME.lower():
+                p = p / APP_NAME
+            self.dir_var.set(str(p))
+
+    def _start_install(self) -> None:
+        if self._installing:
+            return
+        raw_dir = self.dir_var.get().strip()
+        if not raw_dir:
+            messagebox.showerror(APP_NAME, "Укажите папку установки.", parent=self)
+            return
+
+        target_dir = Path(raw_dir)
+        self._installing = True
+        self.install_btn.configure(state="disabled")
+        self.browse_btn.configure(state="disabled")
+        self.entry.configure(state="disabled")
+        self.status_lbl.configure(text="Распаковка файлов...", fg="#60a5fa")
+
+        def worker() -> None:
+            try:
+                payload_zip = _get_payload_path()
+                if not payload_zip.is_file():
+                    raise FileNotFoundError(f"Архив данных не найден: {{payload_zip}}")
+
+                target_dir.mkdir(parents=True, exist_ok=True)
+                with zipfile.ZipFile(payload_zip, "r") as zf:
+                    for member in zf.infolist():
+                        if member.is_dir():
+                            continue
+                        dest = target_dir / Path(member.filename)
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        if dest.exists() and (
+                            dest.parts[-2:-1] == ("total",) or dest.name == "compilers.txt"
+                        ):
+                            continue
+                        with zf.open(member, "r") as src, open(dest, "wb") as dst:
+                            shutil.copyfileobj(src, dst)
+
+                exe_path = target_dir / f"{{APP_NAME}}.exe"
+                ico_path = target_dir / "icon.ico"
+
+                if sys.platform == "win32":
+                    if self.desktop_var.get():
+                        desktop_lnk = Path(os.path.expanduser("~")) / "Desktop" / f"{{APP_NAME}}.lnk"
+                        _create_shortcut_windows(exe_path, desktop_lnk, target_dir, ico_path)
+                    if self.startmenu_var.get():
+                        appdata = os.environ.get("APPDATA")
+                        if appdata:
+                            start_lnk = (
+                                Path(appdata)
+                                / "Microsoft"
+                                / "Windows"
+                                / "Start Menu"
+                                / "Programs"
+                                / f"{{APP_NAME}}.lnk"
+                            )
+                            _create_shortcut_windows(exe_path, start_lnk, target_dir, ico_path)
+
+                self.after(0, lambda: self._on_done(exe_path))
+            except Exception as exc:
+                self.after(0, lambda: self._on_error(str(exc)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_done(self, exe_path: Path) -> None:
+        self.status_lbl.configure(text="Установка завершена!", fg="#34d399")
+        if self.launch_var.get() and exe_path.is_file():
+            try:
+                subprocess.Popen([str(exe_path)], cwd=str(exe_path.parent))
+            except Exception:
+                pass
+            self.destroy()
+        else:
+            messagebox.showinfo(APP_NAME, f"{{APP_NAME}} успешно установлен в:\\n{{exe_path.parent}}", parent=self)
+            self.destroy()
+
+    def _on_error(self, err_msg: str) -> None:
+        self._installing = False
+        self.install_btn.configure(state="normal")
+        self.browse_btn.configure(state="normal")
+        self.entry.configure(state="normal")
+        self.status_lbl.configure(text="Ошибка установки", fg="#f43f5e")
+        messagebox.showerror(APP_NAME, f"Не удалось установить {{APP_NAME}}:\\n{{err_msg}}", parent=self)
+
+
+if __name__ == "__main__":
+    _enable_dpi()
+    app = SetupWizard()
+    app.mainloop()
+'''
+    script_path.write_text(code, encoding="utf-8")
+
+
+def cleanup_artifacts() -> None:
+    for folder in ("_build_tmp", "release", "build", "dist", "__pycache__"):
+        target = ROOT / folder
+        if target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+    for spec in ROOT.glob("*.spec"):
+        spec.unlink(missing_ok=True)
+
+
+def build() -> None:
+    if sys.platform != "win32":
+        print("This installer builder is configured for Windows (.exe).")
+        sys.exit(1)
+
+    if not ENTRY_FILE.is_file():
+        print(f"Entry file not found: {ENTRY_FILE}")
+        sys.exit(1)
+
+    ensure_pyinstaller()
+    src_cfg = ensure_source_ide_config()
+
+    cleanup_artifacts()
+    if FINAL_INSTALLER.exists():
+        FINAL_INSTALLER.unlink()
+
+    BUNDLE_DIR.mkdir(parents=True, exist_ok=True)
+
+    hidden_imports = [
+        "core",
+        "ide.window",
+        "ide.editor",
+        "ide.highlighter",
+    ]
+    if (IDE_DIR / "app.py").exists():
+        hidden_imports.append("ide.app")
+    hidden_imports.extend(collect_lang_hidden_imports())
+
+    cmd_app = [
+        sys.executable,
+        "-m",
+        "PyInstaller",
+        "--noconfirm",
+        "--clean",
+        "--onefile",
+        "--windowed",
+        "--paths",
+        str(ROOT),
+        "--distpath",
+        str(BUNDLE_DIR),
+        "--workpath",
+        str(WORK_DIR / "pyi_app_work"),
+        "--specpath",
+        str(WORK_DIR),
+        "--name",
+        APP_NAME,
+    ]
+    for mod in hidden_imports:
+        cmd_app.extend(["--hidden-import", mod])
+
+    if ICON_FILE.is_file():
+        cmd_app.extend(["--icon", str(ICON_FILE)])
+        cmd_app.extend(["--add-data", f"{ICON_FILE};."])
+
+    cmd_app.extend(["--add-data", f"{src_cfg};."])
+    cmd_app.extend(["--add-data", f"{src_cfg};ide"])
+    if LANGS_DIR.is_dir():
+        cmd_app.extend(["--add-data", f"{LANGS_DIR};langs"])
+    if IDE_DIR.is_dir():
+        cmd_app.extend(["--add-data", f"{IDE_DIR};ide"])
+    cmd_app.append(str(ENTRY_FILE))
+
+    try:
+        print("=== [1/3] Building SCLT.exe ===")
+        subprocess.check_call(cmd_app, cwd=str(ROOT))
+
+        built_app = BUNDLE_DIR / f"{APP_NAME}.exe"
+        if not built_app.is_file():
+            raise RuntimeError("Failed to build SCLT.exe")
+
+        print("=== [2/3] Packing SCLT.exe + total + extension + langs ===")
+        prepare_bundle_files(BUNDLE_DIR)
+        pack_payload_zip(BUNDLE_DIR, PAYLOAD_ZIP)
+        write_installer_script(INSTALLER_SCRIPT)
+
+        print("=== [3/3] Building standalone Windows installer SCLT_Setup.exe ===")
+        cmd_setup = [
+            sys.executable,
+            "-m",
+            "PyInstaller",
+            "--noconfirm",
+            "--clean",
+            "--onefile",
+            "--windowed",
+            "--distpath",
+            str(ROOT),
+            "--workpath",
+            str(WORK_DIR / "pyi_setup_work"),
+            "--specpath",
+            str(WORK_DIR),
+            "--add-data",
+            f"{PAYLOAD_ZIP};.",
+            "--name",
+            f"{APP_NAME}_Setup",
+        ]
+        if ICON_FILE.is_file():
+            cmd_setup.extend(["--icon", str(ICON_FILE)])
+        cmd_setup.append(str(INSTALLER_SCRIPT))
+
+        subprocess.check_call(cmd_setup, cwd=str(ROOT))
+    finally:
+        cleanup_artifacts()
+
+    if FINAL_INSTALLER.is_file():
+        print(f"\n[OK] Standalone Windows installer ready: {FINAL_INSTALLER}")
+    else:
+        print("Installer build failed.")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    build()
