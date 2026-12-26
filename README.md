@@ -6,7 +6,7 @@
 
 [![C++17](https://img.shields.io/badge/C++-17-blue.svg)](https://en.cppreference.com/w/cpp/17)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-yellow.svg)](https://www.python.org/)
-[![License](https://img.shields.io/badge/license-mit--not--claude-green.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-mit--no--claude-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows-blue.svg)]()
 [![Status](https://img.shields.io/badge/status-active-brightgreen.svg)]()
 
