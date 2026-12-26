@@ -1,7 +1,12 @@
 
 <div align="center">
 
-![SCLT Lang](assets/banner.svg)
+<div align="center">
+  <picture>
+    <source media="(max-width: 768px)" srcset="assets/banner-static.png">
+    <img src="assets/banner.svg?v=2" width="720" height="192" alt="SCLT Lang">
+  </picture>
+</div>
 
 **Declarative DSL and minimal IDE for generating memory-safe C++17 skeletons with AI task markers and post-generation verification**
 
