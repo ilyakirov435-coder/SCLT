@@ -5,10 +5,16 @@
 
 **Declarative DSL and minimal IDE for generating memory-safe C++17 skeletons with AI task markers and post-generation verification**
 
+<div align="center">
+
+![SCLT Lang](assets/banner.svg)
+
+**Declarative DSL and minimal IDE for generating memory-safe C++17 skeletons with AI task markers and post-generation verification**
+
 [![C++17](https://img.shields.io/badge/C++-17-blue.svg)](https://en.cppreference.com/w/cpp/17)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-yellow.svg)](https://www.python.org/)
-[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows-blue.svg)]()
+[![License](https://img.shields.io/badge/license-mit--not--claude-green.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)]()
 [![Status](https://img.shields.io/badge/status-active-brightgreen.svg)]()
 
 
