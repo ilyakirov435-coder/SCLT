@@ -1,6 +1,6 @@
 <div align="center">
 
-![SCLT Lang](assets/banner.svg)
+![SCLT Lang](assets/banner.png)
 
 **Declarative DSL and minimal IDE for generating memory-safe C++17 skeletons with AI task markers and post-generation verification**
 
