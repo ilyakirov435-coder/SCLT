@@ -1,183 +1,333 @@
+
 <div align="center">
 
-![SCLT lange](assets/banner.svg)
+![SCLT Lang](assets/banner.svg)
 
-# SCLT Lang
+**Declarative DSL and minimal IDE for generating memory-safe C++17 skeletons with AI task markers and post-generation verification**
+
+[![C++17](https://img.shields.io/badge/C++-17-blue.svg)](https://en.cppreference.com/w/cpp/17)
+[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Platform](https://img.shields.io/badge/platform-Windows-lightgrey.svg)]()
+[![Status](https://img.shields.io/badge/status-active-brightgreen.svg)]()
+
+
 </div>
 
-Declarative DSL and minimal IDE for generating memory-safe C++17 skeletons with AI task markers and post-generation verification (with a modular architecture easily extensible to other target languages).
+---
+
+## Overview
+
+**SCLT** is a declarative domain-specific language (DSL) and development environment for generating **memory-safe C++17 skeletons** intended for AI completion. The architecture is modular and extensible to other target languages and external compilers.
+
+It lets you define architecture, abstract actions, stack/heap memory ownership rules, and file operations, while a built-in inspector verifies AI-generated code for leaks and contract compliance.
+
+<div align="center">
+
+| Declarative DSL | Memory-safe C++17 | AI markers | Post-verification |
+|:---:|:---:|:---:|:---:|
+| Strict syntax | No leaks or UAF | `// [AI_TASK: ...]` | Trust score 0–100 |
+
+</div>
+
+---
 
 ## SCLT Documentation
 
-**SCLT** is a declarative domain-specific language (DSL) and development environment for generating memory-safe C++17 skeletons intended for AI completion, designed with a modular architecture for easy modification and extension to other target languages. It lets you define architecture, abstract actions, and strict memory ownership rules, while a built-in inspector verifies AI-generated code for leaks and contract compliance.
+### Basic Syntax Rules
+
+| Rule | Description |
+|------|-------------|
+| **Indentation** | Strictly **4 spaces** for nested blocks |
+| **Line endings** | Single statements end with `;` · Block headers (`def`, `create afunc`, `create aclass`, `call`, `if`, `elif`, `else`, `while`, `for`) end with `:` |
+| **Comments** | Single-line: `//` or `#` |
+| **Identifiers** | Hyphens are supported (`hold-down` → `hold_down` when transpiled to C++) |
 
 ---
 
-## Basic Syntax Rules
+### 1. Variables, Constants & Types
 
-* **Indentation:** strictly **4 spaces** for nested blocks.
-* **Line Endings:**
-  * Single statements end with a semicolon `;`.
-  * Block headers (`def`, `CREATE`, `CALL AC`, `if`, `else`, `while`, `for`) end with a colon `:`.
-* **Comments:** single-line comments start with `//`.
-* **Identifiers:** hyphens are supported in identifier names (e.g., `hold-down`) and are automatically converted to underscores (`hold_down`) when transpiled to C++.
-
----
-
-## 1. Variables & Types
-
-Types are inferred automatically upon first assignment:
+Types are inferred automatically on first assignment:
 
 ```sclt
-count = 10;                  // int
-speed = 15.5;                // double
-title = "SCLT Engine";       // std::string
-is_active = true;            // bool
-pos2d = Vec2{0.0, -1.0};     // Vec2 {0.0, -1.0}
-pos3d = Vec3{1.0, 2.0, 3.0}; // Vec3 {1.0, 2.0, 3.0}
+count = 10;                    // int
+speed = 15.5;                  // double
+title = "SCLT Engine";         // std::string
+is_active = true;              // bool
+color_hex = 0xFF00AA;          // int (hex literal)
+pos2d = Vec2(0.0, -1.0);       // Vec2 {0.0, -1.0}
+pos3d = Vec3(1.0, 2.0, 3.0);   // Vec3 {1.0, 2.0, 3.0}
+
+// Compile-time constants (transpiles to constexpr auto)
+const MAX_SPEED = 100.0;
+const GRAVITY = 9.81;
 ```
 
-* **`Vec2{x, y}`** and **`Vec3{x, y, z}`** (the third argument is optional and defaults to `0.0`) automatically include `struct Vec2` and `struct Vec3` definitions in the generated C++ file when used.
-* Compound assignments are supported: `+=`, `-=`, `*=`, `/=`, `%=`.
+> **Notes**
+> - `Vec2(x, y)` and `Vec3(x, y, z)` (curly-brace `Vec2{...}` / `Vec3{...}` also supported) automatically include `struct Vec2` / `struct Vec3` definitions in the generated C++ file.
+> - Struct fields can be read and mutated directly: `pos3d.x = pos3d.x + 5.5;`
+> - Compound assignments are supported: `+=`, `-=`, `*=`, `/=`, `%=`
+> - Reassigning a `const` variable is blocked at transpile time
 
 ---
 
-## 2. Functions & Built-in Operations
+### 2. Lists & Stack Arrays
 
-Regular functions are declared using the `def` keyword. The return type (`auto` or `void`) is automatically determined by the presence of a `return` statement.
+#### Dynamic Lists (`std::vector`)
+
+```sclt
+// Standard and shorthand list initialization
+items = [10, -5, 0, 25, 999, 42];
+ark["hello", "test"];
+
+// Indexing
+if ark[1] == "test":
+    items[0] = 100;
+```
+
+#### Fixed Stack Buffers (`std::array`)
+
+For deterministic zero-overhead buffers on the stack without heap allocation or manual `free`:
+
+```sclt
+// 1. Zero/default-initialized stack array of 16 elements
+stack buffer[16] = 0;
+
+// 2. Explicit element list
+stack coords[3] = [10.0, 20.0, 0.0];
+stack palette[4] = [0xFF0000, 0x00FF00, 0x0000FF, 0xFFFFFF];
+
+// 3. Stack buffer of structs
+stack path[8] = Vec3(0.0, 0.0, 0.0);
+
+// 4. Indexing & struct field mutation
+buffer[0] = 42;
+coords[2] = coords[0] + coords[1];
+path[1].x = 15.5;
+```
+
+---
+
+### 3. Functions & Built-in Operations
+
+Regular functions are declared with `def`. The return type (`auto` or `void`) is determined automatically by the presence of a `return` statement.
 
 ```sclt
 def calc_boost(base, bonus):
     return base + bonus;
 ```
 
-### Input & Output
-* **`print(a, b, ...);`** — outputs values via `std::cout` followed by a newline. An empty call `print();` prints a blank line.
-* **`input(var);`** — reads input into `var` via `std::cin >> var` (creates a `std::string` if the variable is not yet declared).
-* **`input("Enter name: ");`** — displays a prompt and reads a line using the built-in `sclt_input(...)` helper. An empty call `input();` waits for a keypress (`std::cin.get()`).
+#### Input, Output & String Interpolation
 
-### Built-in Math
-Standard math functions are available without the `std::` prefix (required headers `<cmath>`, `<numeric>`, and `<algorithm>` are included automatically):
-`pow`, `sqrt`, `cbrt`, `hypot`, `exp`, `exp2`, `log`, `log10`, `log2`, `abs`, `fmod`, `ceil`, `floor`, `round`, `trunc`, `fma`, `gcd`, `lcm`, `clamp`.
+| Operation | Description |
+|-----------|-------------|
+| `print(a, b, ...);` | Output via `std::cout` followed by a newline. Supports f-strings: `print(f"Processed: {item}");` |
+| `print();` | Prints a blank line |
+| `input(var);` | Reads into `var` via `std::cin >> var` (creates a `std::string` if the variable is not yet declared) |
+| `input("Enter name: ");` | Displays a prompt and reads a line via `sclt_input(...)` |
+| `input();` | Waits for a keypress (`std::cin.get()`) |
 
----
+#### Built-in Math
 
-## 3. Memory Management (`ALLOC`, `FREE`, `take`)
+Available without the `std::` prefix (headers `<cmath>`, `<numeric>`, `<algorithm>` are included automatically):
 
-The transpiler tracks the state of every allocated variable at compile time and blocks compilation on **memory leaks**, **Double-Free**, **Use-After-Free**, **Use-After-Move**, or mismatched memory states across `if/else` branches and `while`/`for` loops.
-
-```sclt
-// Object allocation (transpiles to new Player(100))
-ALLOC player = Player(100);
-
-// Array allocation (transpiles to new int)
-ALLOC grid = int;
-
-// Memory deallocation (transpiles to delete / delete and sets pointer to nullptr)
-FREE player;
-FREE grid;
-```
-
-### Ownership Transfer (`take`)
-By default, passing a pointer to a function is treated as a borrow (read-only — calling `delete` inside the function is forbidden). If a function should take ownership and free the memory itself, prefix the parameter with `take`:
-
-```sclt
-CREATE AF destroy_entity(take entity):
-    "cleanup" = arg("delete the object and release resources", entity);
-
-ALLOC enemy = Enemy(50);
-CALL AF destroy_entity(enemy); // Ownership transferred; FREE enemy in main is no longer required
+```text
+pow, sqrt, cbrt, hypot, exp, exp2, log, log10, log2, abs,
+fmod, ceil, floor, round, trunc, fma, gcd, lcm, clamp
 ```
 
 ---
 
-## 4. Abstract AI Blocks (`AF` and `AC`)
+### 4. Memory Management (`alloc`, `free`, `take`)
 
-The core feature of SCLT is separating strict program structure from tasks delegated to an AI (`// [AI_TASK: ...]`).
+The transpiler tracks the state of every allocated variable and stream at compile time and **blocks compilation** on:
 
-### `CREATE AF` — Action Function
-Generates a templated `void` function. You can mix regular code with `arg(...)` steps for the AI to implement:
+- memory/resource leaks
+- Double-Free
+- Use-After-Free
+- Use-After-Move
+- freeing stack arrays
+- mismatched memory states across `if/elif/else` branches and `while/for` loops
 
 ```sclt
-CREATE AF move(direction, speed):
-    "move" = arg("move the object in direction", direction);
-    "speed" = arg("at speed", speed);
+// Primitive, object, and array heap allocations
+alloc counter = 1;
+alloc player = Player(100);
+alloc grid = int[64];
+
+// Deallocation (transpiles to delete / delete[] and sets pointer to nullptr)
+free counter;
+free player;
+free grid;
+```
+
+#### Ownership Transfer (`take`)
+
+By default, passing a pointer to a function is treated as a **borrow** (read-only — calling `free`/`delete` inside the function is forbidden). If a function should take ownership and free the memory itself, prefix the parameter with `take`:
+
+```sclt
+create afunc destroy_entity(take entity):
+    "cleanup" = spec("delete the object and release resources", entity);
+
+alloc enemy = Enemy(50);
+call afunc destroy_entity(enemy); // Ownership transferred; free enemy in main is no longer required
+```
+
+---
+
+### 5. Abstract AI Blocks (`afunc`, `aclass`, `spec`)
+
+> **Core feature of SCLT** — separating strict program structure from tasks delegated to AI (`// [AI_TASK: ...]`).
+
+#### `create afunc` — Abstract Action Function
+
+Generates a templated `void` function. Regular code can be mixed with `spec(...)` steps for the AI:
+
+```sclt
+create afunc move(direction, speed):
+    "move" = spec("move the object in direction", direction);
+    "speed" = spec("at speed", speed);
     print("move end");
 ```
 
-Calling an action:
-```sclt
-CALL AF move(Vec2{0.0, -1.0}, 15);
-```
-
-### `CREATE AC` — Action Condition
-Generates a templated `bool` function. Only `arg(...)` condition steps are allowed inside its body:
+Calling an abstract function:
 
 ```sclt
-CREATE AC hold-down(key):
-    "hold-down" = arg("check whether the key is held down", key);
+call afunc move(Vec2(0.0, -1.0), 15);
 ```
 
-Reactive condition call (transpiles to an `if (hold_down("W")) { ... }` block):
+#### `create aclass` — Abstract Condition / Context
+
+Generates a templated `bool` function. Only `spec(...)` steps are allowed inside its body:
+
 ```sclt
-CALL AC hold-down("W"):
-    CALL AF move(Vec2{0.0, -1.0}, 15);
+create aclass hold-down(key):
+    "hold-down" = spec("check whether the key is held down", key);
 ```
 
-*Note:* If an undeclared boolean variable is used in an `if` or `while` condition inside a `CALL AC` block (e.g., `if is_grounded:`), the transpiler automatically creates a context flag `bool is_grounded = false;` with an `[AI_TASK]` marker so the AI can bind it to actual state.
+Reactive condition call (transpiles to `if (hold_down("W")) { ... }`):
+
+```sclt
+call hold-down("W"):
+    call afunc move(Vec2(0.0, -1.0), 15);
+```
+
+> **Note:** if an undeclared boolean variable is used in an `if` or `while` condition inside a `call <aclass>():` block (e.g. `if is_grounded:`), the transpiler automatically creates a context flag `bool is_grounded = false;` with an `[AI_TASK]` marker so the AI can bind it to actual state.
+
+#### Releasing Abstract Entities
+
+An abstract function or condition scope can be explicitly closed when no longer needed (calling it afterward triggers a compile-time error):
+
+```sclt
+free afunc move;
+free aclass hold-down;
+```
 
 ---
 
-## 5. Branching, Loops & Modules
+### 6. Branching, Loops & Modules
 
-### Conditionals & Loops
+#### Conditionals & Logical Operators
+
+Supports `if`, `elif`, `else` and readable boolean operators `and`, `or`, `not`:
+
 ```sclt
-if speed > 20:
+if speed > 20 and not is_paused:
     print("Fast");
-else:
+elif speed > 0 or is_boosting:
     print("Normal");
+else:
+    print("Stopped");
+```
 
+#### Loops (`while`, `for ... in`, `break`, `continue`)
+
+```sclt
 while is_active:
     speed -= 1;
 
 for i in range(0, 10, 2):
     print(i);
-```
-*The `range` function supports 1 (`range(stop)`), 2 (`range(start, stop)`), or 3 (`range(start, stop, step)`) arguments.*
 
-### Module Imports
+for item in items:
+    if item < 0:
+        continue;
+    if item == 999:
+        break;
+    print(f"Item: {item}");
+```
+
+> The `range` function supports 1 (`range(stop)`), 2 (`range(start, stop)`), or 3 (`range(start, stop, step)`) arguments.
+
+#### Module Imports (`import` & `from ... import ...`)
+
 ```sclt
 import physics;
+from math_utils import clamp_speed, normalize_vec;
 ```
-Includes `.cpp`, `.hpp`, or `.h` files from the `extension/` directory next to the application (or falls back to a standard system header `#include <physics>`).
+
+- Includes `.cpp` (SCLT modules), `.hpp`, or `.h` files from the `extension/` directory next to the application (or falls back to a standard system header).
+- Selective `from <module> import <symbols>;` bundles only the requested declarations into the generated C++ skeleton while preserving clean modular imports when decompiling back to SCLT.
 
 ---
 
-## 6. IDE Workflow
+### 7. File System Operations
 
-1. **Write Code** — create a file in the editor (`New` / `Ctrl+N`, opens with the starter template by default). Project files are stored in the `total/` directory (toggle the sidebar with `files` or `Ctrl+B`).
-2. **`F5` (Check)** — run a quick syntax and memory-leak check without modifying the editor buffer.
-3. **`Comp`** — transpile SCLT line-by-line into a C++17 skeleton and automatically copy the generated code to the clipboard.
-4. **`Prompt`** — copy ready-to-use system instructions for an AI (`copy comp` for filling in a skeleton, or `copy decomp` for converting plain C++ into SCLT).
-5. **`Analysis`** — open the comparison window for `input cpp` (skeleton) and `output cpp` (AI response). The inspector checks `#include` preservation, struct/signature integrity, absence of `goto` and C-style memory calls (`malloc`/`free`), and `take` ownership rules (`new`/`delete`), outputting a trust score (`0–100`).
-6. **`Decomp`** — reverse-transpile C++17 code back into SCLT syntax.
+SCLT includes built-in helpers for reading, writing, and searching files (automatically includes `<fstream>` and `<filesystem>`):
 
-### Configuration & Extensibility (`ide/config.txt`)
-The `ide/config.txt` file configures the active target language generator (from `langs/<generator_name>/`) and the UI/error message language (`eng` or `ru`):
+```sclt
+// High-level file helpers
+write_file("app.log", "Session started\n");
+append_file("app.log", "Status: OK\n");
 
-```text
-cpp = genCpp
-LANG: eng
+if file_exists("app.log"):
+    content = read_file("app.log");
+    lines = read_lines("app.log");
+    for line in lines:
+        if contains(line, "OK"):
+            print(f"Matched: {line}");
+
+// Directory file search
+logs = find_files("logs/", ".txt");
+
+// Managed file stream with compile-time leak tracking (alloc / free)
+alloc stream = file("app.log", "r");
+first_line = read_line(stream);
+free stream;
 ```
 
 ---
+
+### 8. IDE Workflow
+
+| Step | Action | Description |
+|:---:|--------|-------------|
+| **1** | **Write Code** | Create a file in the editor (`New` / `Ctrl+N`, opens with the starter template by default). Project files are stored in `total/` (toggle the sidebar with `files` or `Ctrl+B`). |
+| **2** | **F5 (Check)** | Animated line-by-line syntax and memory/resource-leak check without modifying the editor buffer. |
+| **3** | **Comp** | Transpile SCLT line-by-line into a C++17 skeleton and automatically copy the generated code to the clipboard. |
+| **4** | **Prompt** | Copy ready-to-use system instructions for AI (`copy comp` for filling in a skeleton, `copy decomp` for converting plain C++ into SCLT). |
+| **5** | **Analysis** | Comparison window for `input cpp` (skeleton) and `output cpp` (AI response). The inspector checks `#include` preservation, struct/signature integrity, absence of `goto` and C-style memory calls (`malloc`/`free`), and `take` ownership rules (`new`/`delete`), outputting a **trust score (0–100)**. |
+| **6** | **Decomp** | Reverse-transpile C++17 code back into SCLT syntax. |
+| **7** | **Run (Ctrl+R)** | Compile and run the active file using the external compiler or runtime linked to the current language package. |
+
+---
+
+### 9. Settings, Language Packages & External Compilers
+
+The **Settings** button in the toolbar opens the configuration window:
+
+- Switch the IDE and compiler diagnostic language between `eng` and `ru` (saved in `ide/config.txt`)
+- Import new target language generator packages from `.zip` archives into `langs/<package_name>/` (each package contains `config`, `log.py`, and the `lang/` subpackage)
+- Link external compilers or interpreters (`g++`, `clang++`, `python`) per language package for one-click execution via `Run (Ctrl+R)`
+
+---
+
+
 <img src="assets/win.svg" width="300" alt="Windows">
 
-The standalone Windows executable requires no Python installation or external dependencies:
+**Standalone executable requires no Python installation or external dependencies**
 
-[INSTALLER FOR WINDOWS](https://github.com/ilyakirov435-coder/SCLT/blob/main/release/SCLT_Setup.exe)
+Includes: `SCLT.exe`, `total/`, `extension/`, `langs/`, IDE configs
 
----
-<img src="assets/linux.svg" width="300" alt="Linux">
+[![Download](https://img.shields.io/badge/Download-SCLT_Setup.exe-blue?style=for-the-badge)](https://github.com/ilyakirov435-coder/SCLT/blob/main/release/SCLT_Setup.exe)
 
-Sorry, this will be added in the future. :(
+
