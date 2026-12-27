@@ -328,6 +328,6 @@ The **Settings** button in the toolbar opens the configuration window:
 
 Includes: `SCLT.exe`, `total/`, `extension/`, `langs/`, IDE configs
 
-[![Download](https://img.shields.io/badge/Download-SCLT_Setup.exe-blue?style=for-the-badge)](https://github.com/ilyakirov435-coder/SCLT/blob/main/release/SCLT_Setup.exe)
+[![Download](https://img.shields.io/badge/Download-SCLT_Setup.exe-blue?style=for-the-badge)](https://github.com/ilyakirov435-coder/SCLT/blob/main/release/SCLT_Setup_1.0.1.exe)
 
 
