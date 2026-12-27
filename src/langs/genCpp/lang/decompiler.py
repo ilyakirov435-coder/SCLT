@@ -89,6 +89,16 @@ class SCLTDecompiler:
     def _restore_ident(self, ident: str) -> str:
         return self.ident_to_raw.get(ident, ident)
 
+    def _is_service_comment(self, stripped: str) -> bool:
+        """Проверяет, является ли комментарий внутренним служебным маркером компилятора."""
+        return stripped.startswith((
+            "// [SCLT_IMPORT:",
+            "// [SCLT_FROM:",
+            "// [MEMORY_RULE:",
+            "// [AI_TASK:",
+            "// [SCLT:",
+        ))
+
     def _collect_module_symbols(self, mod_name: str) -> Set[str]:
         """Считывает имена функций, абстракций и констант из extension/<mod_name>.cpp, чтобы не дублировать их."""
         symbols: Set[str] = set()
@@ -382,6 +392,7 @@ class SCLTDecompiler:
                 idx += 1
                 continue
 
+            # Обычные пользовательские комментарии внутри блоков и main
             if stripped.startswith("//"):
                 out.append(f"{indent}{stripped}")
                 idx += 1
@@ -726,6 +737,36 @@ class SCLTDecompiler:
 
         return out
 
+    def _prescan_definitions(self, raw_lines: List[str]) -> None:
+        """Предварительно собирает имена afunc и aclass, чтобы вызовы в def корректно распознавались."""
+        idx = 0
+        while idx < len(raw_lines):
+            stripped = raw_lines[idx].strip()
+            fn_m = re.match(r"^(void|bool|auto)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\((.*)\)\s*\{$", stripped)
+            if fn_m:
+                ret_type = fn_m.group(1)
+                fn_ident = fn_m.group(2)
+                body_lines, next_idx = self._extract_brace_block(raw_lines, idx)
+                if fn_ident != "main":
+                    is_ac = ret_type == "bool" and any(
+                        ("[AI_TASK: aclass " in bl or "[AI_TASK: AC " in bl) for bl in body_lines
+                    )
+                    is_af = ret_type == "void" and any("[AI_TASK: [" in bl for bl in body_lines)
+                    if is_ac:
+                        self.ac_names.add(fn_ident)
+                        for bl in body_lines:
+                            ac_raw_m = re.search(r"//\s*\[AI_TASK:\s*(?:aclass|AC)\s+([A-Za-z0-9_-]+)\s*[-—]", bl)
+                            if ac_raw_m:
+                                self.ident_to_raw[fn_ident] = ac_raw_m.group(1)
+                                break
+                    elif is_af:
+                        self.af_names.add(fn_ident)
+                    else:
+                        self.user_func_names.add(fn_ident)
+                idx = next_idx
+                continue
+            idx += 1
+
     def decompile(self, cpp_source: str) -> str:
         self.af_names = set()
         self.ac_names = set()
@@ -767,6 +808,9 @@ class SCLTDecompiler:
                         self.imported_symbols.add(_sanitize_ident(sym))
                 self.imported_symbols.update(self._collect_module_symbols(mod_name))
 
+        # Предварительно регистрируем afunc / aclass, чтобы вызовы в def корректно декомпилировались
+        self._prescan_definitions(raw_lines)
+
         std_helpers = {
             "<iostream>",
             "<string>",
@@ -783,10 +827,12 @@ class SCLTDecompiler:
 
         idx = 0
         dsl_consts: List[str] = []
-        dsl_defs: List[str] = []
+        dsl_abstract_defs: List[str] = []
+        dsl_func_defs: List[str] = []
         seen_defs: Set[str] = set()
         seen_consts: Set[str] = set()
         main_body: List[str] = []
+        pending_comments: List[str] = []
 
         while idx < len(raw_lines):
             stripped = raw_lines[idx].strip()
@@ -795,7 +841,13 @@ class SCLTDecompiler:
                 idx += 1
                 continue
 
-            if stripped.startswith(("// [SCLT_IMPORT:", "// [SCLT_FROM:")):
+            if self._is_service_comment(stripped):
+                idx += 1
+                continue
+
+            # Собираем пользовательские комментарии верхнего уровня
+            if stripped.startswith("//"):
+                pending_comments.append(stripped)
                 idx += 1
                 continue
 
@@ -839,8 +891,11 @@ class SCLTDecompiler:
                 c_name = top_const_m.group(1)
                 if c_name not in self.imported_symbols and c_name not in seen_consts:
                     seen_consts.add(c_name)
+                    if pending_comments:
+                        dsl_consts.extend(pending_comments)
                     rhs = self._convert_expr(top_const_m.group(2))
                     dsl_consts.append(f"const {c_name} = {rhs};")
+                pending_comments.clear()
                 idx += 1
                 continue
 
@@ -852,28 +907,16 @@ class SCLTDecompiler:
                 body_lines, next_idx = self._extract_brace_block(raw_lines, idx)
 
                 if fn_ident == "main":
-                    main_body = self._decompile_statements(body_lines, indent_level=0)
+                    if pending_comments:
+                        main_body.extend(pending_comments)
+                        pending_comments.clear()
+                    main_body.extend(self._decompile_statements(body_lines, indent_level=0))
                     idx = next_idx
                     continue
 
-                is_ac = ret_type == "bool" and any(
-                    ("[AI_TASK: aclass " in bl or "[AI_TASK: AC " in bl) for bl in body_lines
-                )
-                is_af = ret_type == "void" and any("[AI_TASK: [" in bl for bl in body_lines)
-
-                raw_ac_name = fn_ident
-                if is_ac:
-                    self.ac_names.add(fn_ident)
-                    for bl in body_lines:
-                        ac_raw_m = re.search(r"//\s*\[AI_TASK:\s*(?:aclass|AC)\s+([A-Za-z0-9_-]+)\s*[-—]", bl)
-                        if ac_raw_m:
-                            raw_ac_name = ac_raw_m.group(1)
-                            break
-                    self.ident_to_raw[fn_ident] = raw_ac_name
-                elif is_af:
-                    self.af_names.add(fn_ident)
-                else:
-                    self.user_func_names.add(fn_ident)
+                is_ac = fn_ident in self.ac_names
+                is_af = fn_ident in self.af_names
+                raw_ac_name = self._restore_ident(fn_ident)
 
                 # Пропускаем импортированные символы и дубликаты
                 if (
@@ -881,15 +924,21 @@ class SCLTDecompiler:
                     or raw_ac_name in self.imported_symbols
                     or fn_ident in seen_defs
                 ):
+                    pending_comments.clear()
                     idx = next_idx
                     continue
 
                 seen_defs.add(fn_ident)
+                target_defs = dsl_abstract_defs if (is_ac or is_af) else dsl_func_defs
+                if pending_comments:
+                    target_defs.extend(pending_comments)
+                    pending_comments.clear()
+
                 params = self._parse_func_params(fn_args_raw, body_lines)
                 param_str = ", ".join(params)
 
                 if is_ac:
-                    dsl_defs.append(f"create aclass {raw_ac_name}({param_str}):")
+                    target_defs.append(f"create aclass {raw_ac_name}({param_str}):")
                     for bl in body_lines:
                         step_m = re.search(
                             r"//\s*\[AI_TASK:\s*(?:aclass|AC)\s+[A-Za-z0-9_-]+\s*[-—]\s*\[([^\]]+)\]\s*(.*?)(?:\s*<([A-Za-z0-9_-]+)>)?\s*\]",
@@ -898,27 +947,30 @@ class SCLTDecompiler:
                         if step_m:
                             s_key, s_desc, s_var = step_m.group(1), step_m.group(2), step_m.group(3)
                             if s_var:
-                                dsl_defs.append(f'    "{s_key}" = spec("{s_desc}", {s_var});')
+                                target_defs.append(f'    "{s_key}" = spec("{s_desc}", {s_var});')
                             else:
-                                dsl_defs.append(f'    "{s_key}" = spec("{s_desc}");')
-                    dsl_defs.append("")
+                                target_defs.append(f'    "{s_key}" = spec("{s_desc}");')
+                    target_defs.append("")
                 elif is_af:
-                    dsl_defs.append(f"create afunc {fn_ident}({param_str}):")
+                    target_defs.append(f"create afunc {fn_ident}({param_str}):")
                     inner = self._decompile_statements(body_lines, indent_level=1)
-                    dsl_defs.extend(inner)
-                    dsl_defs.append("")
+                    target_defs.extend(inner)
+                    target_defs.append("")
                 else:
-                    dsl_defs.append(f"def {fn_ident}({param_str}):")
+                    target_defs.append(f"def {fn_ident}({param_str}):")
                     inner = self._decompile_statements(body_lines, indent_level=1)
-                    dsl_defs.extend(inner)
-                    dsl_defs.append("")
+                    target_defs.extend(inner)
+                    target_defs.append("")
 
                 idx = next_idx
                 continue
 
             if stripped == "int main() {":
                 body_lines, next_idx = self._extract_brace_block(raw_lines, idx)
-                main_body = self._decompile_statements(body_lines, indent_level=0)
+                if pending_comments:
+                    main_body.extend(pending_comments)
+                    pending_comments.clear()
+                main_body.extend(self._decompile_statements(body_lines, indent_level=0))
                 idx = next_idx
                 continue
 
@@ -937,7 +989,11 @@ class SCLTDecompiler:
             result_lines.extend(dsl_consts)
             result_lines.append("")
 
-        result_lines.extend(dsl_defs)
+        # Сначала размещаем create afunc и create aclass, затем def, чтобы исключить ошибку необъявленной сущности
+        result_lines.extend(dsl_abstract_defs)
+        result_lines.extend(dsl_func_defs)
+        if pending_comments:
+            result_lines.extend(pending_comments)
         result_lines.extend(main_body)
 
         while result_lines and not result_lines[-1].strip():

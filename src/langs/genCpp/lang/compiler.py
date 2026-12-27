@@ -22,10 +22,10 @@ except ImportError:
 register_messages(
     {
         "ru": {
-            "gen_ctx_flag": "{indent}// [AI_TASK: контекстный флаг '{flag}' в блоке call aclass - свяжи с состоянием]",
-            "gen_mem_take": "    // [MEMORY_RULE: ПРАВО ВЛАДЕНИЯ (take) передано для: {params} - ОБЯЗАТЕЛЬНО освободи через delete / delete[] / close!]",
-            "gen_mem_borrow": "    // [MEMORY_RULE: ТОЛЬКО ЧТЕНИЕ/ИСПОЛЬЗОВАНИЕ для: {params} - ЗАПРЕЩЕНО вызывать delete/free!]",
-            "gen_free_abstract": "{indent}// [SCLT: сущность {kind} '{name}' освобождена]",
+            "gen_ctx_flag": "{indent}// [AI_TASK: context flag '{flag}' in call aclass block - bind to state]",
+            "gen_mem_take": "    // [MEMORY_RULE: OWNERSHIP (take) transferred for: {params} - MUST be freed via delete / delete[] / close!]",
+            "gen_mem_borrow": "    // [MEMORY_RULE: READ-ONLY / BORROWED for: {params} - DO NOT call delete/free!]",
+            "gen_free_abstract": "{indent}// [SCLT: {kind} '{name}' freed]",
         },
         "eng": {
             "gen_ctx_flag": "{indent}// [AI_TASK: context flag '{flag}' in call aclass block - bind to state]",

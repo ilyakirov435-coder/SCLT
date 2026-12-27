@@ -8,10 +8,11 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "SCLT"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 ENTRY_FILE = ROOT / "main.py"
 ICON_FILE = ROOT / "icon.ico"
+INSTALL_ICON_FILE = ROOT / "install.ico"
 LANGS_DIR = ROOT / "langs"
 IDE_DIR = ROOT / "ide"
 TOTAL_DIR = ROOT / "total"
@@ -23,7 +24,7 @@ WORK_DIR = ROOT / "_build_tmp"
 BUNDLE_DIR = WORK_DIR / "bundle"
 PAYLOAD_ZIP = WORK_DIR / "payload.zip"
 INSTALLER_SCRIPT = WORK_DIR / "installer_gui.py"
-FINAL_INSTALLER = ROOT / f"{APP_NAME}_Setup.exe"
+FINAL_INSTALLER = ROOT / f"{APP_NAME}_Setup_{APP_VERSION}.exe"
 
 DEFAULT_CONFIG_TEXT = "cpp = genCpp\nLANG: eng\n"
 
@@ -34,6 +35,26 @@ def ensure_pyinstaller() -> None:
     except ImportError:
         print("Installing PyInstaller...")
         subprocess.check_call([sys.executable, "-m", "pip", "install", "pyinstaller"])
+
+
+def collect_ide_hidden_imports() -> list[str]:
+    imports: list[str] = [
+        "core",
+        "ide",
+        "ide.window",
+        "ide.red",
+        "ide.analysis",
+        "ide.editor",
+        "ide.highlighter",
+    ]
+    if IDE_DIR.is_dir():
+        for py_file in sorted(IDE_DIR.glob("*.py")):
+            if py_file.name == "__init__.py":
+                continue
+            mod_name = f"ide.{py_file.stem}"
+            if mod_name not in imports:
+                imports.append(mod_name)
+    return imports
 
 
 def collect_lang_hidden_imports() -> list[str]:
@@ -124,7 +145,7 @@ def prepare_bundle_files(target_dir: Path) -> None:
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
         )
 
-    # 5. Иконка
+    # 5. Иконка приложения
     if ICON_FILE.is_file():
         shutil.copy2(ICON_FILE, target_dir / "icon.ico")
 
@@ -155,10 +176,26 @@ APP_NAME = "{APP_NAME}"
 APP_VERSION = "{APP_VERSION}"
 
 
-def _get_payload_path() -> Path:
+def _get_bundle_root() -> Path:
     if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
-        return Path(getattr(sys, "_MEIPASS")) / "payload.zip"
-    return Path(__file__).resolve().parent / "payload.zip"
+        return Path(getattr(sys, "_MEIPASS"))
+    return Path(__file__).resolve().parent
+
+
+def _get_payload_path() -> Path:
+    return _get_bundle_root() / "payload.zip"
+
+
+def _apply_installer_icon(win: tk.Tk) -> None:
+    base = _get_bundle_root()
+    for name in ("install.ico", "icon.ico"):
+        ico = base / name
+        if ico.is_file():
+            try:
+                win.iconbitmap(default=str(ico))
+                return
+            except Exception:
+                pass
 
 
 def _enable_dpi() -> None:
@@ -211,6 +248,7 @@ class SetupWizard(tk.Tk):
         self.title(f"{{APP_NAME}} v{{APP_VERSION}} — Установка")
         self.resizable(False, False)
         self.configure(bg="#1c1c1c")
+        _apply_installer_icon(self)
 
         self.dir_var = tk.StringVar(value=str(_default_install_dir()))
         self.desktop_var = tk.BooleanVar(value=True)
@@ -433,7 +471,7 @@ class SetupWizard(tk.Tk):
                 pass
             self.destroy()
         else:
-            messagebox.showinfo(APP_NAME, f"{{APP_NAME}} успешно установлен в:\\n{{exe_path.parent}}", parent=self)
+            messagebox.showinfo(APP_NAME, f"{{APP_NAME}} v{{APP_VERSION}} успешно установлен в:\\n{{exe_path.parent}}", parent=self)
             self.destroy()
 
     def _on_error(self, err_msg: str) -> None:
@@ -480,14 +518,7 @@ def build() -> None:
 
     BUNDLE_DIR.mkdir(parents=True, exist_ok=True)
 
-    hidden_imports = [
-        "core",
-        "ide.window",
-        "ide.editor",
-        "ide.highlighter",
-    ]
-    if (IDE_DIR / "app.py").exists():
-        hidden_imports.append("ide.app")
+    hidden_imports = collect_ide_hidden_imports()
     hidden_imports.extend(collect_lang_hidden_imports())
 
     cmd_app = [
@@ -525,19 +556,20 @@ def build() -> None:
     cmd_app.append(str(ENTRY_FILE))
 
     try:
-        print("=== [1/3] Building SCLT.exe ===")
+        print(f"=== [1/3] Building {APP_NAME}.exe v{APP_VERSION} ===")
         subprocess.check_call(cmd_app, cwd=str(ROOT))
 
         built_app = BUNDLE_DIR / f"{APP_NAME}.exe"
         if not built_app.is_file():
-            raise RuntimeError("Failed to build SCLT.exe")
+            raise RuntimeError(f"Failed to build {APP_NAME}.exe")
 
         print("=== [2/3] Packing SCLT.exe + total + extension + langs ===")
         prepare_bundle_files(BUNDLE_DIR)
         pack_payload_zip(BUNDLE_DIR, PAYLOAD_ZIP)
         write_installer_script(INSTALLER_SCRIPT)
 
-        print("=== [3/3] Building standalone Windows installer SCLT_Setup.exe ===")
+        print(f"=== [3/3] Building standalone Windows installer {FINAL_INSTALLER.name} ===")
+        setup_icon = INSTALL_ICON_FILE if INSTALL_ICON_FILE.is_file() else ICON_FILE
         cmd_setup = [
             sys.executable,
             "-m",
@@ -555,10 +587,11 @@ def build() -> None:
             "--add-data",
             f"{PAYLOAD_ZIP};.",
             "--name",
-            f"{APP_NAME}_Setup",
+            FINAL_INSTALLER.stem,
         ]
-        if ICON_FILE.is_file():
-            cmd_setup.extend(["--icon", str(ICON_FILE)])
+        if setup_icon.is_file():
+            cmd_setup.extend(["--icon", str(setup_icon)])
+            cmd_setup.extend(["--add-data", f"{setup_icon};."])
         cmd_setup.append(str(INSTALLER_SCRIPT))
 
         subprocess.check_call(cmd_setup, cwd=str(ROOT))
