@@ -10,6 +10,7 @@
 [![Platform](https://img.shields.io/badge/platform-Windows-blue.svg)]()
 [![Status](https://img.shields.io/badge/status-active-brightgreen.svg)]()
 
+![SCLT Lang](assets/image.svg)
 
 </div>
 
