@@ -248,12 +248,38 @@ class SCLTDecompiler:
                 break
         return expr
 
+    def _restore_ai_prompt(self, prompt_text: str) -> str:
+        """Восстанавливает аргументы (строки и переменные <var>) из текстового описания AI_EVAL."""
+        tokens = re.split(r"(<[A-Za-z_][A-Za-z0-9_]*>)", prompt_text)
+        parts: List[str] = []
+        for idx_t, tok in enumerate(tokens):
+            if not tok:
+                continue
+            var_m = re.match(r"^<([A-Za-z_][A-Za-z0-9_]*)>$", tok)
+            if var_m:
+                parts.append(self._restore_ident(var_m.group(1)))
+            else:
+                # Убираем служебный пробел-разделитель, который компилятор вставляет между частями промпта
+                clean_str = tok
+                if idx_t > 0 and clean_str.startswith(" "):
+                    clean_str = clean_str[1:]
+                if idx_t < len(tokens) - 1 and clean_str.endswith(" "):
+                    clean_str = clean_str[:-1]
+                if clean_str:
+                    escaped = clean_str.replace("\\", "\\\\").replace('"', '\\"')
+                    parts.append(f'"{escaped}"')
+        return f"({', '.join(parts)})" if parts else '("")'
+
     def _convert_expr(self, expr: str) -> str:
         expr = expr.strip()
 
-        ai_eval_m = re.match(r"^/\*\s*\[AI_EVAL:\s*(.+?)\s*\]\s*\*/\s*0$", expr)
-        if ai_eval_m:
-            return f'("{ai_eval_m.group(1)}")'
+        # Замена встроенных выражений /* [AI_EVAL: ...] */ 0 в любом месте выражения (в т.ч. в сравнениях)
+        if "/* [AI_EVAL:" in expr:
+            expr = re.sub(
+                r"/\*\s*\[AI_EVAL:\s*(.+?)\s*\]\s*\*/\s*0\b",
+                lambda m: self._restore_ai_prompt(m.group(1)),
+                expr,
+            )
 
         vec2_m = re.match(
             r"^Vec2\s*\{\s*static_cast<double>\((.+)\)\s*,\s*static_cast<double>\((.+)\)\s*\}$",
