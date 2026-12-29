@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import ast
 import importlib
 import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 
 def get_app_dir() -> Path:
@@ -31,40 +33,315 @@ TOTAL_DIR = get_app_dir() / "total"
 SOURCE_EXT = ".cpp"
 TARGET_EXT = ".cpp"
 
-STARTER = """// Абстрактная функция: аппаратный сбор и анализ аудио-фрейма
-create afunc capture_audio_frame(buf, size):
-    "hw_read" = spec("Захватить сэмплы с аудио-устройства в массив buf длиной size", buf);
-    "rms_calc" = spec("Вычислить среднеквадратичную амплитуду сигнала", buf);
+# =====================================================================
+# БАЗОВЫЕ НАСТРОЙКИ И ПАЛИТРЫ ПО УМОЛЧАНИЮ
+# =====================================================================
+DEFAULT_THEMES: dict[str, dict[str, str | int]] = {
+    "light": {
+        "toolbar_bg": "#ffffff",
+        "surface_bg": "#ffffff",
+        "sidebar_bg": "#fafafa",
+        "console_bg": "#f6f6f6",
+        "border": "#eeeeee",
+        "text_primary": "#374151",
+        "text_muted": "#9ca3af",
+        "btn_hover": "#f3f4f6",
+        "btn_active": "#e5e7eb",
+        "list_select_bg": "#eff6ff",
+        "list_select_fg": "#2563eb",
+        "scroll_thumb": "#e2e4e9",
+        "scroll_hover": "#c5c9d2",
+        "prompt_err": "#ec4899",
+        "prompt_ok": "#10b981",
+        "prompt_info": "#6366f1",
+        "console_fg": "#4b5563",
+        "anim_line_bg": "#fce7f3",
+        "titlebar_color": 0x00FFFFFF,
+        "border_color": 0x00FFFFFF,
+        "titlebar_text": 0x00374151,
+    },
+    "dark": {
+        "toolbar_bg": "#1c1c1c",
+        "surface_bg": "#1c1c1c",
+        "sidebar_bg": "#181818",
+        "console_bg": "#242424",
+        "border": "#2a2a2a",
+        "text_primary": "#b4b4b4",
+        "text_muted": "#737373",
+        "btn_hover": "#282828",
+        "btn_active": "#323232",
+        "list_select_bg": "#332d1a",
+        "list_select_fg": "#ffcc00",
+        "scroll_thumb": "#333333",
+        "scroll_hover": "#4b4b4b",
+        "prompt_err": "#f43f5e",
+        "prompt_ok": "#34d399",
+        "prompt_info": "#ffcc00",
+        "console_fg": "#d4d4d4",
+        "anim_line_bg": "#9e0046",
+        "titlebar_color": 0x001C1C1C,
+        "border_color": 0x001C1C1C,
+        "titlebar_text": 0x00B4B4B4,
+    },
+}
 
-// Абстрактный класс: ИИ-классификатор акустических событий
-create aclass acoustic_guard(energy, coords):
-    "classify" = spec("Определить тип звука по энергии и вектору направления", coords);
 
-// Функция обработки с передачей владения буфером (take)
-def process_session(take samples, count):
-    pos = Vec3(1.5, 0.0, 2.0);
+def find_root_config() -> Path | None:
+    """Поиск файла конфигурации в директории ide/ и корне приложения."""
+    search_dirs = (
+        get_app_dir() / "ide",
+        Path(__file__).resolve().parent / "ide",
+        get_app_dir(),
+        Path(__file__).resolve().parent,
+        get_bundle_dir() / "ide",
+        get_bundle_dir(),
+    )
+    seen: set[Path] = set()
+    for base in search_dirs:
+        if base in seen:
+            continue
+        seen.add(base)
+        for name in ("config.txt", "config", "config.cfg", "config.ini"):
+            cfg_path = base / name
+            if cfg_path.is_file():
+                return cfg_path
+    return None
+
+
+def load_app_config(config_path: Path | None = None) -> dict[str, Any]:
+    """
+    Парсит конфиг приложения формата:
+      <ext>: <lang_package>   (например: cpp: genCpp или cpp = genCpp)
+      LANG: ru
+      THEME: light
+      UI_FONT_SIZE: 9
+      UI_SMALL_FONT_SIZE: 7
+      MONO_FONT_SIZE: 9
+      "light": { ... },
+      "dark": { ... },
+    """
+    cfg: dict[str, Any] = {
+        "lang_packages": {"cpp": "genCpp"},
+        "LANG": "ru",
+        "THEME": "light",
+        "UI_FONT_FAMILY": "Segoe UI",
+        "UI_FONT_SIZE": 9,
+        "UI_SMALL_FONT_SIZE": 7,
+        "MONO_FONT_SIZE": 9,
+        "themes": {
+            "light": dict(DEFAULT_THEMES["light"]),
+            "dark": dict(DEFAULT_THEMES["dark"]),
+        },
+    }
+
+    path = config_path or find_root_config()
+    if not path or not path.is_file():
+        return cfg
+
+    try:
+        raw_text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return cfg
+
+    dict_lines: list[str] = []
+    in_dict_block = False
+    parsed_lang_packages: dict[str, str] = {}
+
+    for raw_line in raw_text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith(("#", "//")):
+            continue
+
+        # Начало блока палитр ("light": { ... или "dark": { ...)
+        if not in_dict_block and (
+            stripped.startswith('"light"')
+            or stripped.startswith("'light'")
+            or stripped.startswith('"dark"')
+            or stripped.startswith("'dark'")
+        ):
+            in_dict_block = True
+
+        if in_dict_block:
+            dict_lines.append(raw_line)
+            continue
+
+        if stripped.endswith(";"):
+            stripped = stripped[:-1].strip()
+
+        if ":" in stripped:
+            key, val = stripped.split(":", 1)
+        elif "=" in stripped:
+            key, val = stripped.split("=", 1)
+        else:
+            continue
+
+        key = key.strip().strip("\"'")
+        val = val.strip().rstrip(",").strip("\"'")
+
+        if not key or not val:
+            continue
+
+        if key in ("UI_FONT_SIZE", "UI_SMALL_FONT_SIZE", "MONO_FONT_SIZE"):
+            try:
+                cfg[key] = int(val)
+            except ValueError:
+                pass
+        elif key == "THEME":
+            cfg["THEME"] = "dark" if val.lower() == "dark" else "light"
+        elif key in ("LANG", "UI_FONT_FAMILY"):
+            cfg[key] = val
+        else:
+            ext_key = key.lstrip(".").lower()
+            parsed_lang_packages[ext_key] = val
+
+    if parsed_lang_packages:
+        cfg["lang_packages"] = parsed_lang_packages
+
+    # Безопасный разбор словарей тем
+    if dict_lines:
+        dict_body = "\n".join(dict_lines).strip()
+        if not dict_body.startswith("{"):
+            dict_body = "{\n" + dict_body + "\n}"
+        try:
+            parsed_themes = ast.literal_eval(dict_body)
+            if isinstance(parsed_themes, dict):
+                for theme_name in ("light", "dark"):
+                    if theme_name in parsed_themes and isinstance(parsed_themes[theme_name], dict):
+                        cfg["themes"][theme_name].update(parsed_themes[theme_name])
+        except Exception:
+            pass
+
+    return cfg
+
+
+def save_config_option(key: str, value: str, config_path: Path | None = None) -> None:
+    """Обновляет или добавляет одиночный параметр KEY: VALUE в config.txt, не затрагивая остальной файл."""
+    APP_CONFIG[key] = value
+    path = config_path or find_root_config()
+    if path is None:
+        path = get_app_dir() / "ide" / "config.txt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"{key}: {value}\n", encoding="utf-8")
+        return
+
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        lines = []
+
+    new_line = f"{key}: {value}"
+    pattern = re.compile(rf"^\s*['\"]?{re.escape(key)}['\"]?\s*[:=]", re.IGNORECASE)
+    in_dict_block = False
+    replaced = False
+
+    for idx, raw in enumerate(lines):
+        s = raw.strip()
+        if not in_dict_block and (
+            s.startswith('"light"')
+            or s.startswith("'light'")
+            or s.startswith('"dark"')
+            or s.startswith("'dark'")
+        ):
+            in_dict_block = True
+        if in_dict_block:
+            break
+        if pattern.match(raw):
+            lines[idx] = new_line
+            replaced = True
+            break
+
+    if not replaced:
+        insert_at = 0
+        for idx, raw in enumerate(lines):
+            s = raw.strip()
+            if s.startswith(('"light"', "'light'", '"dark"', "'dark'")):
+                break
+            if s:
+                insert_at = idx + 1
+        lines.insert(insert_at, new_line)
+
+    try:
+        path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+APP_CONFIG: dict[str, Any] = load_app_config()
+LANG_PACKAGES: dict[str, str] = APP_CONFIG["lang_packages"]
+DEFAULT_GEN_MODULE: str = next(iter(LANG_PACKAGES.values()), "genCpp")
+DEFAULT_LANG: str = APP_CONFIG["LANG"]
+
+
+def get_gen_module_for_ext(ext: str) -> str:
+    """Возвращает пакет генератора по расширению файла (например '.cpp' -> 'genCpp')."""
+    clean_ext = ext.strip().lstrip(".").lower()
+    return LANG_PACKAGES.get(clean_ext, DEFAULT_GEN_MODULE)
+
+
+def reload_app_config(config_path: Path | None = None) -> dict[str, Any]:
+    """Перечитывает конфиг и обновляет глобальные настройки и пакеты языков."""
+    global DEFAULT_GEN_MODULE, DEFAULT_LANG
+    new_cfg = load_app_config(config_path)
+
+    for theme_name in ("light", "dark"):
+        APP_CONFIG["themes"][theme_name].clear()
+        APP_CONFIG["themes"][theme_name].update(new_cfg["themes"][theme_name])
+
+    LANG_PACKAGES.clear()
+    LANG_PACKAGES.update(new_cfg["lang_packages"])
+
+    for key in ("LANG", "THEME", "UI_FONT_FAMILY", "UI_FONT_SIZE", "UI_SMALL_FONT_SIZE", "MONO_FONT_SIZE"):
+        APP_CONFIG[key] = new_cfg[key]
+
+    DEFAULT_GEN_MODULE = next(iter(LANG_PACKAGES.values()), "genCpp")
+    DEFAULT_LANG = APP_CONFIG["LANG"]
+    return APP_CONFIG
+
+
+STARTER = """device_id = "mic_array_01";
+
+// Inheritable behavior template: hardware capture and audio frame analysis
+abstract audio_pipeline(sensor):
+    condition("runs whenever a new buffer is received from sensor ", sensor);
+    capture(buf_size):
+        arg("Capture audio samples from device ", sensor, " into a buffer of length ", buf_size);
+        rms = arg("Calculate root mean square amplitude for signal of length ", buf_size);
+
+// Concrete processing module inheriting the template behavior
+func primary_mic():
+    @audio_pipeline(device_id);
+    buf_size = 256;
+
+// Reactive trigger for acoustic signal anomalies
+trigger acoustic_anomaly(coords):
+    if ("is an acoustic anomaly detected at coordinates ", coords, "?") == 1:
+        true;
+
+// Event handler when the trigger fires
+acoustic_anomaly(Vec3(1.5, 0.0, 2.0)):
+    print("Alert: acoustic anomaly detected!");
+
+// Session function taking ownership of the buffer (take) and freeing memory
+func process_session(take samples, count):
     for i in range(3):
-        call afunc capture_audio_frame(samples, count);
-        call acoustic_guard(i, pos):
-            if is_anomaly == true:
-                print(f"Alert: acoustic anomaly detected at step {i}");
+        primary_mic_capture();
+        print(f"Frame {i} processed, buffer size: {count}");
     free samples;
 
-// Точка входа: выделение памяти, запуск сессии и очистка абстракции
+// Entry point: memory allocation and session execution
 alloc audio_buf = float[256];
 process_session(audio_buf, 256);
-free afunc capture_audio_frame;
 print("Session finished cleanly.");
 """
 
 
-def get_lang_meta(gen_module: str = "genCpp") -> tuple[str, str]:
-    """Читает name и file из langs/<pkg>/config (или config.txt)."""
-    pkg = gen_module.strip()
+def get_lang_meta(gen_module: str | None = None) -> tuple[str, str]:
+    """Читает name и file из langs/<pkg>/config (или config.txt) строго через ':'."""
+    pkg = (gen_module or DEFAULT_GEN_MODULE).strip()
     if pkg.endswith(".py"):
         pkg = pkg[:-3]
     if not pkg:
-        pkg = "genCpp"
+        pkg = DEFAULT_GEN_MODULE
 
     lang_name = pkg
     file_ext = TARGET_EXT
@@ -82,12 +359,9 @@ def get_lang_meta(gen_module: str = "genCpp") -> tuple[str, str]:
                         continue
                     if line.endswith(";"):
                         line = line[:-1].strip()
-                    if ":" in line:
-                        k, v = line.split(":", 1)
-                    elif "=" in line:
-                        k, v = line.split("=", 1)
-                    else:
+                    if ":" not in line:
                         continue
+                    k, v = line.split(":", 1)
                     k = k.strip().lower()
                     v = v.strip().strip('"').strip("'")
                     if k == "name" and v:
@@ -181,7 +455,7 @@ def _load_parser_module(gen_module: str):
     if pkg.endswith(".py"):
         pkg = pkg[:-3]
     if not pkg:
-        pkg = "genCpp"
+        pkg = DEFAULT_GEN_MODULE
 
     for mod_path in (f"langs.{pkg}.lang.parser", f"langs.{pkg}.parser", f"langs.{pkg}"):
         try:
@@ -193,14 +467,17 @@ def _load_parser_module(gen_module: str):
     raise ImportError(f"Модуль 'parser' с классом 'SCLTTranspiler' не найден в пакете 'langs.{pkg}'.")
 
 
-def _translate_source(code: str, gen_module: str = "genCpp", lang: str = "eng"):
-    parser_mod = _load_parser_module(gen_module)
+def _translate_source(code: str, gen_module: str | None = None, lang: str | None = None):
+    active_gen = gen_module or DEFAULT_GEN_MODULE
+    active_lang = lang or DEFAULT_LANG
+
+    parser_mod = _load_parser_module(active_gen)
     transpiler_cls = getattr(parser_mod, "SCLTTranspiler")
     try:
-        transpiler = transpiler_cls(gen_module=gen_module, lang=lang)
+        transpiler = transpiler_cls(gen_module=active_gen, lang=active_lang)
     except TypeError:
         try:
-            transpiler = transpiler_cls(gen_module=gen_module)
+            transpiler = transpiler_cls(gen_module=active_gen)
         except TypeError:
             transpiler = transpiler_cls()
     cpp = transpiler.transpile(code)
@@ -224,9 +501,13 @@ def compile_sclt(
     name: str = "program",
     root=None,
     target_path: Path | None = None,
-    gen_module: str = "genCpp",
-    lang: str = "eng",
+    gen_module: str | None = None,
+    lang: str | None = None,
 ) -> CompileResult:
+    if gen_module is None:
+        ext = Path(target_path).suffix if target_path else Path(name).suffix
+        gen_module = get_gen_module_for_ext(ext) if ext else DEFAULT_GEN_MODULE
+
     try:
         tr = _translate_source(code, gen_module=gen_module, lang=lang)
     except (SyntaxError, ValueError, ImportError) as exc:

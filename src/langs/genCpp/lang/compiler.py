@@ -22,13 +22,13 @@ except ImportError:
 register_messages(
     {
         "ru": {
-            "gen_ctx_flag": "{indent}// [AI_TASK: context flag '{flag}' in call aclass block - bind to state]",
-            "gen_mem_take": "    // [MEMORY_RULE: OWNERSHIP (take) transferred for: {params} - MUST be freed via delete / delete[] / close!]",
-            "gen_mem_borrow": "    // [MEMORY_RULE: READ-ONLY / BORROWED for: {params} - DO NOT call delete/free!]",
-            "gen_free_abstract": "{indent}// [SCLT: {kind} '{name}' freed]",
+            "gen_ctx_flag": "{indent}// [AI_TASK: контекстный флаг '{flag}' - привязать к состоянию]",
+            "gen_mem_take": "    // [MEMORY_RULE: ПРАВО ВЛАДЕНИЯ (take) передано для: {params} - ОБЯЗАТЕЛЬНО освободить через delete / delete[] / close!]",
+            "gen_mem_borrow": "    // [MEMORY_RULE: ТОЛЬКО ЧТЕНИЕ / ЗАИМСТВОВАНИЕ для: {params} - НЕ вызывать delete/free!]",
+            "gen_free_abstract": "{indent}// [SCLT: {kind} '{name}' освобождена]",
         },
         "eng": {
-            "gen_ctx_flag": "{indent}// [AI_TASK: context flag '{flag}' in call aclass block - bind to state]",
+            "gen_ctx_flag": "{indent}// [AI_TASK: context flag '{flag}' - bind to state]",
             "gen_mem_take": "    // [MEMORY_RULE: OWNERSHIP (take) transferred for: {params} - MUST be freed via delete / delete[] / close!]",
             "gen_mem_borrow": "    // [MEMORY_RULE: READ-ONLY / BORROWED for: {params} - DO NOT call delete/free!]",
             "gen_free_abstract": "{indent}// [SCLT: {kind} '{name}' freed]",
@@ -138,6 +138,9 @@ class CppGenerator:
             self.auto_includes.add(h)
         return cpp_fn, ret_type
 
+    def format_ai_expr(self, prompt_text: str) -> Tuple[str, str]:
+        return f"/* [AI_EVAL: {prompt_text}] */ 0", "int"
+
     def format_vec2(self, args: List[str]) -> Tuple[str, str]:
         self.needs_vec2 = True
         x, y = args[0], args[1]
@@ -217,6 +220,14 @@ class CppGenerator:
             return f"{indent}// [AI_TASK: [{key}] {desc} <{var_name}>]"
         return f"{indent}// [AI_TASK: [{key}] {desc}]"
 
+    def emit_ai_context(self, indent: str, context_text: str) -> str:
+        return f"{indent}// [AI_CONTEXT: {context_text}]"
+
+    def emit_ai_task(self, indent: str, task_text: str, target_var: str = "") -> str:
+        if target_var:
+            return f"{indent}// [AI_TASK: {task_text} -> <{target_var}>]"
+        return f"{indent}// [AI_TASK: {task_text}]"
+
     def emit_return(self, indent: str, expr: Optional[str]) -> str:
         return f"{indent}return {expr};" if expr else f"{indent}return;"
 
@@ -287,12 +298,6 @@ class CppGenerator:
 
     def emit_free_abstract(self, indent: str, kind: str, raw_name: str) -> str:
         return msg(self.lang, "gen_free_abstract", indent=indent, kind=kind, name=raw_name)
-
-    def emit_call_ac_open(self, indent: str, ident_name: str, args: List[str]) -> str:
-        return f"{indent}if ({ident_name}({', '.join(args)})) {{"
-
-    def emit_call_af(self, indent: str, ident_name: str, args: List[str]) -> str:
-        return f"{indent}{ident_name}({', '.join(args)});"
 
     def emit_if_open(self, indent: str, cond: str) -> str:
         if cond.startswith("(") and cond.endswith(")"):
@@ -371,21 +376,27 @@ class CppGenerator:
         return f"{indent}{type_name} {var_name} = {rhs};"
 
     def count_abstract_tasks(self, abstracts: Dict) -> int:
-        total = 0
-        for adef in abstracts.values():
-            if adef.kind == "AC":
-                total += len(adef.steps)
-        return total
+        return 0
 
     def render_user_functions(self, user_funcs: Dict) -> List[str]:
         lines: List[str] = []
-        for ufunc in user_funcs.values():
+        for key, ufunc in user_funcs.items():
+            is_trigger = isinstance(key, str) and key.startswith("__trigger_")
+            inherit_meta = getattr(ufunc, "inherit_meta", "")
+
             for comment in getattr(ufunc, "leading_comments", []):
                 lines.append(comment)
 
+            if is_trigger:
+                lines.append(f"// [SCLT_TRIGGER: {ufunc.raw_name}]")
+            elif inherit_meta == "__skip__":
+                lines.append("// [SCLT_FUNC_INHERIT_PART]")
+            elif inherit_meta:
+                lines.append(f"// [SCLT_FUNC_INHERIT: {inherit_meta}]")
+
             tpl_params = ", ".join(f"typename T_{p.name}" for p in ufunc.params)
             fn_params = ", ".join(f"T_{p.name} {p.name}" for p in ufunc.params)
-            ret_type = "auto" if ufunc.has_return else "void"
+            ret_type = "bool" if is_trigger else ("auto" if ufunc.has_return else "void")
 
             take_params = [p.name for p in ufunc.params if p.take]
             borrow_params = [p.name for p in ufunc.params if not p.take]
@@ -409,46 +420,53 @@ class CppGenerator:
         return lines
 
     def render_abstract_functions(self, abstracts: Dict) -> List[str]:
+        """Компилирует abstract в реальный C++ struct со спецметками для декомпилятора."""
         lines: List[str] = []
-        for adef in abstracts.values():
-            for comment in getattr(adef, "leading_comments", []):
+        for tpl in abstracts.values():
+            if getattr(tpl, "imported", False):
+                continue
+
+            for comment in getattr(tpl, "leading_comments", []):
                 lines.append(comment)
 
-            tpl_params = ", ".join(f"typename T_{p.name} = int" for p in adef.params)
-            fn_params = ", ".join(f"T_{p.name} {p.name} = T_{p.name}{{}}" for p in adef.params)
-            ret_type = "void" if adef.kind == "AF" else "bool"
+            param_names = ", ".join(p.name for p in tpl.params)
+            lines.append(f"// [SCLT_ABSTRACT: {tpl.raw_name}({param_names})]")
 
-            take_params = [p.name for p in adef.params if p.take]
-            borrow_params = [p.name for p in adef.params if not p.take]
+            if getattr(tpl, "condition_raw", ""):
+                lines.append(f"// [SCLT_CONDITION: {tpl.condition_raw}]")
 
-            if tpl_params:
-                lines.append(f"template <{tpl_params}>")
-            header_line = f"{ret_type} {adef.ident_name}({fn_params}) {{"
-            header_comment = getattr(adef, "header_comment", "")
+            if tpl.params:
+                tpl_head = ", ".join(f"typename T_{p.name} = std::string" for p in tpl.params)
+                lines.append(f"template <{tpl_head}>")
+
+            header_line = f"struct sclt_abstract_{tpl.ident_name} {{"
+            header_comment = getattr(tpl, "header_comment", "")
             if header_comment:
                 header_line = f"{header_line} {header_comment}"
             lines.append(header_line)
 
-            if take_params:
-                lines.append(msg(self.lang, "gen_mem_take", params=", ".join(take_params)))
-            if borrow_params:
-                lines.append(msg(self.lang, "gen_mem_borrow", params=", ".join(borrow_params)))
+            for p in tpl.params:
+                lines.append(f"    T_{p.name} {p.name};")
+            if tpl.params:
+                lines.append("")
 
-            if adef.kind == "AF":
-                lines.extend(adef.body)
-            else:
-                for step in adef.steps:
-                    target_tag = f" <{step.var_name}>" if step.var_name else ""
-                    step_line = (
-                        f"    // [AI_TASK: aclass {adef.raw_name} - [{step.key}] {step.description}{target_tag}]"
-                    )
-                    step_comment = getattr(step, "comment", "")
-                    if step_comment:
-                        step_line = f"{step_line} {step_comment}"
-                    lines.append(step_line)
-                lines.append("    return false;")
+            for act in tpl.actions.values():
+                act_param_names = ", ".join(p.name for p in act.params)
+                lines.append(f"    // [SCLT_ACTION: {act.raw_name}({act_param_names})]")
+                for raw_stmt in getattr(act, "raw_body_lines", []):
+                    lines.append(f"    // [SCLT_ACTION_RAW: {raw_stmt}]")
 
-            lines.append("}")
+                if act.params:
+                    act_tpl = ", ".join(f"typename T_{p.name}" for p in act.params)
+                    lines.append(f"    template <{act_tpl}>")
+                act_fn_params = ", ".join(f"T_{p.name} {p.name}" for p in act.params)
+                lines.append(f"    void {act.ident_name}({act_fn_params}) {{")
+                lines.extend(getattr(act, "compiled_body_lines", []))
+                lines.append("    }")
+                lines.append("")
+
+            lines.append("};")
+            lines.append("// [/SCLT_ABSTRACT]")
             lines.append("")
         return lines
 
@@ -573,8 +591,8 @@ class CppGenerator:
         main_body: List[str],
         const_lines: Optional[List[str]] = None,
     ) -> str:
-        user_defs = self.render_user_functions(user_funcs)
         abstract_defs = self.render_abstract_functions(abstracts)
+        user_defs = self.render_user_functions(user_funcs)
 
         header_lines: List[str] = []
         if self.import_markers:
@@ -634,8 +652,8 @@ class CppGenerator:
         full_lines = (
             header_lines
             + extension_blocks
-            + user_defs
             + abstract_defs
+            + user_defs
             + ["int main() {"]
             + main_body
             + ["    return 0;", "}"]

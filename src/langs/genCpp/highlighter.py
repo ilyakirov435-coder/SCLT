@@ -29,13 +29,17 @@ COLORS = SYNTAX_THEMES["light"]
 
 _STRING_RE = re.compile(r'f?"(?:[^"\\\n]|\\.)*"?|f?\'(?:[^\'\\\n]|\\.)*\'?')
 _NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?)(?![A-Za-z0-9_-])")
-_TASK_RE = re.compile(r"\[(?:AI_TASK|MEMORY_RULE|SCLT_IMPORT|SCLT_FROM|SCLT):[^\n]*")
+_TASK_RE = re.compile(
+    r"\[(?:AI_TASK|AI_CONTEXT|AI_EVAL|MEMORY_RULE|SCLT_ABSTRACT|SCLT_CONDITION|"
+    r"SCLT_ACTION|SCLT_ACTION_RAW|SCLT_FUNC_INHERIT|SCLT_FUNC_INHERIT_PART|"
+    r"SCLT_TRIGGER|SCLT_IMPORT|SCLT_FROM|SCLT|/SCLT_ABSTRACT)[^\n]*"
+)
 
 _WB_L = r"(?<![A-Za-z0-9_-])"
 _WB_R = r"(?![A-Za-z0-9_-])"
 
 _SCLT_BUILTINS = (
-    "str|int|float|double|bool|spec|arg|range|print|input|file|"
+    "str|int|float|double|bool|condition|arg|range|print|input|file|"
     "read_file|read_lines|write_file|append_file|file_exists|find_files|contains|read_line|write|"
     "pow|sqrt|cbrt|hypot|exp|exp2|log|log10|log2|"
     "abs|fmod|ceil|floor|round|trunc|gcd|lcm|clamp|fma"
@@ -47,15 +51,14 @@ SCLT_PATTERNS = [
     (
         "keyword",
         re.compile(
-            rf"{_WB_L}(?:def|fn|if|elif|else|for|while|in|break|continue|return|"
+            rf"{_WB_L}(?:abstract|func|trigger|if|elif|else|for|while|in|break|continue|return|"
             rf"and|or|not|print|input|true|false|take|const|stack){_WB_R}"
         ),
     ),
     (
         "directive",
         re.compile(
-            rf"{_WB_L}(?:create|afunc|aclass|call|alloc|free|import|from|"
-            rf"CREATE|CALL|STOP|AF|AC|ALLOC|FREE){_WB_R}"
+            rf"@[A-Za-z_][A-Za-z0-9_-]*|{_WB_L}(?:alloc|free|import|from|ALLOC|FREE){_WB_R}"
         ),
     ),
     ("string", _STRING_RE),

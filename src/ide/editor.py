@@ -5,6 +5,8 @@ import sys
 import tkinter as tk
 import tkinter.font as tkfont
 
+import core
+
 if sys.platform == "win32":
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -13,39 +15,6 @@ if sys.platform == "win32":
             ctypes.windll.user32.SetProcessDPIAware()
         except Exception:
             pass
-
-EDITOR_THEMES = {
-    "light": {
-        "bg": "#ffffff",
-        "fg": "#383a42",
-        "insert": "#1e1e1e",
-        "select": "#dbeafe",
-        "select_fg": "#1e1e1e",
-        "cur_line": "#f8f9fa",
-        "err_bg": "#ffeef0",
-        "gutter_bg": "#ffffff",
-        "gutter_fg": "#b8bcc4",
-        "gutter_active": "#6b7280",
-        "scroll_track": "#ffffff",
-        "scroll_thumb": "#e2e4e9",
-        "scroll_hover": "#c5c9d2",
-    },
-    "dark": {
-        "bg": "#1c1c1c",
-        "fg": "#d4d4d4",
-        "insert": "#f3f4f6",
-        "select": "#2c3645",
-        "select_fg": "#ffffff",
-        "cur_line": "#222222",
-        "err_bg": "#381c20",
-        "gutter_bg": "#1c1c1c",
-        "gutter_fg": "#555555",
-        "gutter_active": "#9ca3af",
-        "scroll_track": "#1c1c1c",
-        "scroll_thumb": "#333333",
-        "scroll_hover": "#4b4b4b",
-    },
-}
 
 FONT_CANDIDATES = ("Cascadia Code", "JetBrains Mono", "Consolas", "Courier New")
 FONT_SIZE = 9
@@ -60,6 +29,43 @@ CTRL_MAP = {
 }
 
 
+def _get_editor_palette(theme: str) -> dict[str, str]:
+    """Читает цвета редактора из core.APP_CONFIG['themes'][theme] с безопасным фолбэком."""
+    themes = core.APP_CONFIG.get("themes", {})
+    t = themes.get(theme) or themes.get("light") or {}
+    is_dark = theme == "dark"
+
+    surface = str(t.get("surface_bg", "#1c1c1c" if is_dark else "#ffffff"))
+    sidebar = str(t.get("sidebar_bg", "#181818" if is_dark else "#fafafa"))
+    return {
+        "bg": str(t.get("editor_bg", surface)),
+        "fg": str(t.get("editor_fg", "#d4d4d4" if is_dark else "#383a42")),
+        "insert": str(t.get("editor_insert", "#f3f4f6" if is_dark else "#1e1e1e")),
+        "select": str(t.get("editor_select", t.get("list_select_bg", "#2c3645" if is_dark else "#dbeafe"))),
+        "select_fg": str(t.get("editor_select_fg", "#ffffff" if is_dark else "#1e1e1e")),
+        "cur_line": str(t.get("cur_line", t.get("btn_hover", "#222222" if is_dark else "#f8f9fa"))),
+        "err_bg": str(t.get("err_bg", "#381c20" if is_dark else "#ffeef0")),
+        "gutter_bg": str(t.get("gutter_bg", surface)),
+        "gutter_fg": str(t.get("gutter_fg", t.get("text_muted", "#555555" if is_dark else "#b8bcc4"))),
+        "gutter_active": str(t.get("gutter_active", t.get("text_primary", "#9ca3af" if is_dark else "#6b7280"))),
+        "scroll_track": str(t.get("scroll_track", surface)),
+        "scroll_thumb": str(t.get("scroll_thumb", "#333333" if is_dark else "#e2e4e9")),
+        "scroll_hover": str(t.get("scroll_hover", "#4b4b4b" if is_dark else "#c5c9d2")),
+        "sidebar_bg": sidebar,
+    }
+
+
+def _get_configured_mono_size(fallback: int = FONT_SIZE) -> int:
+    """Возвращает актуальный MONO_FONT_SIZE из core.APP_CONFIG."""
+    try:
+        cfg = getattr(core, "APP_CONFIG", None)
+        if isinstance(cfg, dict) and "MONO_FONT_SIZE" in cfg:
+            return int(cfg["MONO_FONT_SIZE"])
+    except (TypeError, ValueError):
+        pass
+    return fallback
+
+
 class SlimScrollbar(tk.Canvas):
     def __init__(self, master, orient: str = "vertical", command=None, thickness: int = 7) -> None:
         self._orient = orient
@@ -69,12 +75,13 @@ class SlimScrollbar(tk.Canvas):
         self._dragging = False
         self._drag_offset = 0.0
         self._hover = False
-        self._thumb_color = EDITOR_THEMES["light"]["scroll_thumb"]
-        self._hover_color = EDITOR_THEMES["light"]["scroll_hover"]
+        pal = _get_editor_palette("light")
+        self._thumb_color = pal["scroll_thumb"]
+        self._hover_color = pal["scroll_hover"]
         kw = {"width": thickness} if orient == "vertical" else {"height": thickness}
         super().__init__(
             master,
-            bg=EDITOR_THEMES["light"]["scroll_track"],
+            bg=pal["scroll_track"],
             highlightthickness=0,
             bd=0,
             **kw,
@@ -178,20 +185,22 @@ class SlimScrollbar(tk.Canvas):
         self._draw()
 
 
-def pick_mono_font(size: int) -> tkfont.Font:
+def pick_mono_font(size: int | None = None) -> tkfont.Font:
+    target_size = size if size is not None else _get_configured_mono_size(FONT_SIZE)
     available = {f.lower(): f for f in tkfont.families()}
     for name in FONT_CANDIDATES:
         if name.lower() in available:
-            return tkfont.Font(family=available[name.lower()], size=size)
-    return tkfont.Font(family="Courier New", size=size)
+            return tkfont.Font(family=available[name.lower()], size=target_size)
+    return tkfont.Font(family="Courier New", size=target_size)
 
 
 class CodeEditor(tk.Frame):
-    def __init__(self, master, theme: str = "light") -> None:
+    def __init__(self, master, theme: str = "light", font: tkfont.Font | None = None) -> None:
         self._theme_name = theme
-        t = EDITOR_THEMES[theme]
+        t = _get_editor_palette(theme)
         super().__init__(master, bg=t["bg"])
-        self.font = pick_mono_font(FONT_SIZE)
+        self._custom_font = font is not None
+        self.font = font if font is not None else pick_mono_font(_get_configured_mono_size(FONT_SIZE))
         self._gutter = tk.Canvas(self, width=48, bg=t["gutter_bg"], highlightthickness=0, bd=0)
         self.text = tk.Text(
             self,
@@ -247,9 +256,22 @@ class CodeEditor(tk.Frame):
         self.apply_theme(theme)
         self.after_idle(self._on_cursor_move)
 
+    def apply_font_size(self, size: int | None = None) -> None:
+        """Обновляет размер шрифта редактора и ширину табуляции."""
+        target_size = size if size is not None else _get_configured_mono_size(FONT_SIZE)
+        try:
+            if int(self.font.cget("size")) != target_size:
+                self.font.configure(size=target_size)
+                self.text.configure(tabs=(self.font.measure(INDENT),))
+                self._redraw_gutter()
+        except Exception:
+            pass
+
     def apply_theme(self, theme: str) -> None:
         self._theme_name = theme
-        t = EDITOR_THEMES[theme]
+        t = _get_editor_palette(theme)
+        if not self._custom_font:
+            self.apply_font_size()
         self.configure(bg=t["bg"])
         self._gutter.configure(bg=t["gutter_bg"])
         self.text.configure(
@@ -281,7 +303,7 @@ class CodeEditor(tk.Frame):
 
     def _redraw_gutter(self) -> None:
         self._gutter.delete("all")
-        t = EDITOR_THEMES[self._theme_name]
+        t = _get_editor_palette(self._theme_name)
         width = self._gutter.winfo_width()
         cur_line = self.text.index("insert").split(".")[0]
         i = self.text.index("@0,0")

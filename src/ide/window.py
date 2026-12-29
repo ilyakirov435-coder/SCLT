@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+from pathlib import Path
 import sys
 import tkinter as tk
 
@@ -8,64 +9,20 @@ import core
 from .editor import pick_mono_font
 
 # =====================================================================
-# ТЕМАТИЧЕСКИЕ ПАЛИТРЫ ЦВЕТОВ
+# ТЕМАТИЧЕСКИЕ ПАЛИТРЫ ЦВЕТОВ И ПАРАМЕТРЫ ИЗ CORE.APP_CONFIG
 # =====================================================================
-APP_THEMES: dict[str, dict[str, str | int]] = {
-    "light": {
-        "toolbar_bg": "#ffffff",
-        "surface_bg": "#ffffff",
-        "sidebar_bg": "#fafafa",
-        "console_bg": "#f6f6f6",
-        "border": "#eeeeee",
-        "text_primary": "#374151",
-        "text_muted": "#9ca3af",
-        "btn_hover": "#f3f4f6",
-        "btn_active": "#e5e7eb",
-        "list_select_bg": "#eff6ff",
-        "list_select_fg": "#2563eb",
-        "scroll_thumb": "#e2e4e9",
-        "scroll_hover": "#c5c9d2",
-        "prompt_err": "#ec4899",
-        "prompt_ok": "#10b981",
-        "prompt_info": "#6366f1",
-        "console_fg": "#4b5563",
-        "anim_line_bg": "#e0f2fe",
-        "titlebar_color": 0x00FFFFFF,
-        "border_color": 0x00FFFFFF,
-        "titlebar_text": 0x00374151,
-    },
-    "dark": {
-        "toolbar_bg": "#1c1c1c",
-        "surface_bg": "#1c1c1c",
-        "sidebar_bg": "#181818",
-        "console_bg": "#242424",
-        "border": "#2a2a2a",
-        "text_primary": "#b4b4b4",
-        "text_muted": "#737373",
-        "btn_hover": "#282828",
-        "btn_active": "#323232",
-        "list_select_bg": "#262f3d",
-        "list_select_fg": "#60a5fa",
-        "scroll_thumb": "#333333",
-        "scroll_hover": "#4b4b4b",
-        "prompt_err": "#f43f5e",
-        "prompt_ok": "#34d399",
-        "prompt_info": "#818cf8",
-        "console_fg": "#d4d4d4",
-        "anim_line_bg": "#1e3a5f",
-        "titlebar_color": 0x001C1C1C,
-        "border_color": 0x001C1C1C,
-        "titlebar_text": 0x00B4B4B4,
-    },
-}
+APP_THEMES: dict[str, dict[str, str | int]] = core.APP_CONFIG["themes"]
+APP_LANG: str = core.APP_CONFIG["LANG"]
+APP_THEME: str = core.APP_CONFIG["THEME"]
+CPP_MODE: str = core.DEFAULT_GEN_MODULE
 
 # =====================================================================
 # ШРИФТЫ ПРИЛОЖЕНИЯ (С ОТЛОЖЕННОЙ ИНИЦИАЛИЗАЦИЕЙ MONO ПОСЛЕ tk.Tk())
 # =====================================================================
-UI_FONT_FAMILY = "Segoe UI"
-UI_FONT_SIZE = 9
-UI_SMALL_FONT_SIZE = 8
-MONO_FONT_SIZE = 10
+UI_FONT_FAMILY: str = core.APP_CONFIG["UI_FONT_FAMILY"]
+UI_FONT_SIZE: int = core.APP_CONFIG["UI_FONT_SIZE"]
+UI_SMALL_FONT_SIZE: int = core.APP_CONFIG["UI_SMALL_FONT_SIZE"]
+MONO_FONT_SIZE: int = core.APP_CONFIG["MONO_FONT_SIZE"]
 
 
 class _LazyFonts(dict):
@@ -73,13 +30,14 @@ class _LazyFonts(dict):
 
     def __getitem__(self, key: str):
         if key == "mono" and super().get("mono") is None:
+            size = int(core.APP_CONFIG.get("MONO_FONT_SIZE", MONO_FONT_SIZE))
             try:
-                mono = pick_mono_font(MONO_FONT_SIZE)
+                mono = pick_mono_font(size)
                 if tk._default_root is not None:
                     super().__setitem__("mono", mono)
                 return mono
             except RuntimeError:
-                return ("Consolas", MONO_FONT_SIZE)
+                return ("Courier New", size)
         return super().__getitem__(key)
 
     def get(self, key: str, default=None):
@@ -97,6 +55,27 @@ FONTS = _LazyFonts(
         "mono": None,
     }
 )
+
+
+def reload_config(config_path: Path | None = None) -> None:
+    """Перечитывает корневой конфиг через core и обновляет шрифты, палитры, тему и язык UI."""
+    global APP_LANG, APP_THEME, CPP_MODE, UI_FONT_FAMILY, UI_FONT_SIZE, UI_SMALL_FONT_SIZE, MONO_FONT_SIZE
+    cfg = core.reload_app_config(config_path)
+
+    APP_LANG = cfg["LANG"]
+    APP_THEME = cfg["THEME"]
+    CPP_MODE = core.DEFAULT_GEN_MODULE
+    UI_FONT_FAMILY = cfg["UI_FONT_FAMILY"]
+    UI_FONT_SIZE = cfg["UI_FONT_SIZE"]
+    UI_SMALL_FONT_SIZE = cfg["UI_SMALL_FONT_SIZE"]
+    MONO_FONT_SIZE = cfg["MONO_FONT_SIZE"]
+
+    FONTS["ui"] = (UI_FONT_FAMILY, UI_FONT_SIZE)
+    FONTS["ui_bold"] = (UI_FONT_FAMILY, UI_FONT_SIZE, "bold")
+    FONTS["ui_small"] = (UI_FONT_FAMILY, UI_SMALL_FONT_SIZE)
+    FONTS["ui_small_bold"] = (UI_FONT_FAMILY, UI_SMALL_FONT_SIZE, "bold")
+    FONTS["mono"] = None
+
 
 # =====================================================================
 # ГОРЯЧИЕ КЛАВИШИ (EN / RU)
@@ -142,6 +121,30 @@ def apply_window_icon(win: tk.Misc) -> None:
         pass
 
 
+def center_window(win: tk.Misc, width: int | None = None, height: int | None = None) -> None:
+    """Центрирует окно по родителю (для Toplevel) или по экрану (для главного окна)."""
+    win.update_idletasks()
+    w = width or win.winfo_width() or win.winfo_reqwidth()
+    h = height or win.winfo_height() or win.winfo_reqheight()
+
+    parent = getattr(win, "master", None)
+    if isinstance(win, tk.Toplevel) and parent is not None and parent.winfo_exists():
+        parent.update_idletasks()
+        pw = parent.winfo_width()
+        ph = parent.winfo_height()
+        if pw > 1 and ph > 1:
+            x = max(0, parent.winfo_rootx() + (pw - w) // 2)
+            y = max(0, parent.winfo_rooty() + (ph - h) // 2)
+            win.geometry(f"{w}x{h}+{x}+{y}")
+            return
+
+    sw = win.winfo_screenwidth()
+    sh = win.winfo_screenheight()
+    x = max(0, (sw - w) // 2)
+    y = max(0, (sh - h) // 2)
+    win.geometry(f"{w}x{h}+{x}+{y}")
+
+
 def center_over_parent(win: tk.Toplevel, parent: tk.Misc, width: int, height: int) -> None:
     win.update_idletasks()
     parent.update_idletasks()
@@ -179,7 +182,8 @@ def apply_windows_titlebar(win: tk.Misc, theme: str) -> None:
                 ctypes.sizeof(is_dark),
             )
 
-        caption_color = ctypes.c_uint(int(APP_THEMES[theme]["titlebar_color"]))
+        t = APP_THEMES[theme]
+        caption_color = ctypes.c_uint(int(t["titlebar_color"]))
         dwmapi.DwmSetWindowAttribute(
             ctypes.c_void_p(hwnd),
             ctypes.c_uint(35),
@@ -187,7 +191,7 @@ def apply_windows_titlebar(win: tk.Misc, theme: str) -> None:
             ctypes.sizeof(caption_color),
         )
 
-        border_color = ctypes.c_uint(int(APP_THEMES[theme]["border_color"]))
+        border_color = ctypes.c_uint(int(t["border_color"]))
         dwmapi.DwmSetWindowAttribute(
             ctypes.c_void_p(hwnd),
             ctypes.c_uint(34),
@@ -195,7 +199,7 @@ def apply_windows_titlebar(win: tk.Misc, theme: str) -> None:
             ctypes.sizeof(border_color),
         )
 
-        text_color = ctypes.c_uint(int(APP_THEMES[theme]["titlebar_text"]))
+        text_color = ctypes.c_uint(int(t["titlebar_text"]))
         dwmapi.DwmSetWindowAttribute(
             ctypes.c_void_p(hwnd),
             ctypes.c_uint(36),
@@ -228,11 +232,13 @@ class MinimalButton(tk.Label):
         pady: int = 4,
     ) -> None:
         self._cmd = command
-        self._bg = str(APP_THEMES["light"]["toolbar_bg"])
-        self._fg = str(APP_THEMES["light"]["text_muted"])
-        self._hover_fg = str(APP_THEMES["light"]["text_primary"])
-        self._hover_bg = str(APP_THEMES["light"]["btn_hover"])
-        self._active_bg = str(APP_THEMES["light"]["btn_active"])
+        active_theme = core.APP_CONFIG.get("THEME", "light")
+        t = APP_THEMES.get(active_theme) or APP_THEMES["light"]
+        self._bg = str(t["toolbar_bg"])
+        self._fg = str(t["text_muted"])
+        self._hover_fg = str(t["text_primary"])
+        self._hover_bg = str(t["btn_hover"])
+        self._active_bg = str(t["btn_active"])
         super().__init__(
             master,
             text=text,
@@ -276,14 +282,15 @@ class BorderlessPopup(tk.Toplevel):
         self,
         master: tk.Misc,
         items: list[tuple[str | None, object]],
-        theme: str = "light",
+        theme: str | None = None,
         font=FONTS["ui"],
         min_width: int = 120,
     ) -> None:
         super().__init__(master)
         self.overrideredirect(True)
         self.transient(master.winfo_toplevel())
-        t = APP_THEMES[theme]
+        resolved_theme = theme or core.APP_CONFIG.get("THEME", "light")
+        t = APP_THEMES[resolved_theme]
 
         self.configure(bg=str(t["border"]), bd=0, highlightthickness=0)
         container = tk.Frame(self, bg=str(t["sidebar_bg"]), bd=0, highlightthickness=0)
@@ -368,11 +375,15 @@ from .red import SCLTApp, SettingsWindow  # noqa: E402
 
 __all__ = [
     "APP_THEMES",
+    "APP_LANG",
+    "APP_THEME",
+    "CPP_MODE",
     "FONTS",
     "UI_FONT_FAMILY",
     "UI_FONT_SIZE",
     "UI_SMALL_FONT_SIZE",
     "MONO_FONT_SIZE",
+    "reload_config",
     "SAVE_KEYS",
     "NEW_KEYS",
     "RUN_KEYS",
@@ -380,6 +391,7 @@ __all__ = [
     "ensure_runtime_sys_path",
     "setup_dpi_awareness",
     "apply_window_icon",
+    "center_window",
     "center_over_parent",
     "apply_windows_titlebar",
     "MinimalButton",

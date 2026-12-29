@@ -44,17 +44,7 @@ def _clean_pkg_name(gen_module: str) -> str:
     pkg = gen_module.strip()
     if pkg.endswith(".py"):
         pkg = pkg[:-3]
-    return pkg or "genCpp"
-
-
-def _get_writable_config_path() -> Path:
-    app_ide_cfg = core.get_app_dir() / "ide" / "config.txt"
-    if app_ide_cfg.exists():
-        return app_ide_cfg
-    local_cfg = Path(__file__).resolve().parent / "config.txt"
-    if local_cfg.exists() and not getattr(sys, "frozen", False):
-        return local_cfg
-    return app_ide_cfg
+    return pkg or core.DEFAULT_GEN_MODULE
 
 
 def _get_compilers_config_path() -> Path:
@@ -102,8 +92,8 @@ def _save_compilers_config(compilers: dict[str, str]) -> Path:
 
 
 def _discover_installed_packages() -> dict[str, str]:
-    """Возвращает {alias: pkg_name} на основе config.txt и папок внутри langs/."""
-    langs, _ = _load_ide_config()
+    """Возвращает {alias: pkg_name} на основе core.LANG_PACKAGES и папок внутри langs/."""
+    langs = dict(core.LANG_PACKAGES)
     known_pkgs = {_clean_pkg_name(v): k for k, v in langs.items()}
 
     for base in (core.get_app_dir(), Path(__file__).resolve().parent.parent, core.get_bundle_dir()):
@@ -115,8 +105,8 @@ def _discover_installed_packages() -> dict[str, str]:
                 continue
             pkg = entry.name
             if pkg not in known_pkgs:
-                meta_name, _ = _read_pkg_config(entry)
-                alias = meta_name or _derive_lang_alias(pkg)
+                meta_name, _ = core.get_lang_meta(pkg)
+                alias = meta_name if meta_name != pkg else _derive_lang_alias(pkg)
                 if alias in langs and _clean_pkg_name(langs[alias]) != pkg:
                     alias = pkg.lower()
                 langs[alias] = pkg
@@ -124,100 +114,9 @@ def _discover_installed_packages() -> dict[str, str]:
     return langs
 
 
-def _read_pkg_config(pkg_dir: Path) -> tuple[str | None, str | None]:
-    """Читает name: ...; и file: ...; из langs/<pkg>/config (или config.txt)."""
-    for fname in ("config", "config.txt", "manifest.txt"):
-        cfg = pkg_dir / fname
-        if not cfg.is_file():
-            continue
-        try:
-            raw = cfg.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        p_name: str | None = None
-        p_ext: str | None = None
-        for line in raw.splitlines():
-            s = line.strip()
-            if not s or s.startswith(("#", "//")):
-                continue
-            if s.endswith(";"):
-                s = s[:-1].strip()
-            if ":" in s:
-                k, v = s.split(":", 1)
-            elif "=" in s:
-                k, v = s.split("=", 1)
-            else:
-                continue
-            k = k.strip().lower()
-            v = v.strip().strip('"').strip("'")
-            if k == "name" and v:
-                p_name = v
-            elif k in ("file", "ext", "extension") and v:
-                p_ext = v if v.startswith(".") else f".{v}"
-        if p_name or p_ext:
-            return p_name, p_ext
-    return None, None
-
-
 def _get_pkg_file_ext(gen_module: str) -> str:
-    if hasattr(core, "get_lang_meta"):
-        _, ext = core.get_lang_meta(gen_module)
-        if ext:
-            return ext
-    pkg = _clean_pkg_name(gen_module)
-    for base in (core.get_app_dir(), Path(__file__).resolve().parent.parent, core.get_bundle_dir()):
-        _, ext = _read_pkg_config(base / "langs" / pkg)
-        if ext:
-            return ext
-    return ".cpp"
-
-
-def _load_ide_config() -> tuple[dict[str, str], str]:
-    langs: dict[str, str] = {}
-    ui_lang = "eng"
-    candidates = [
-        core.get_app_dir() / "ide" / "config.txt",
-        core.get_app_dir() / "config.txt",
-        Path(__file__).resolve().parent / "config.txt",
-        core.get_bundle_dir() / "ide" / "config.txt",
-        core.get_bundle_dir() / "config.txt",
-    ]
-    for cfg_path in candidates:
-        if cfg_path.is_file():
-            try:
-                parsed_langs: dict[str, str] = {}
-                parsed_ui = ui_lang
-                for raw in cfg_path.read_text(encoding="utf-8").splitlines():
-                    line = raw.strip()
-                    if not line or line.startswith(("#", "//")):
-                        continue
-                    if line.upper().startswith("LANG:"):
-                        val = line.split(":", 1)[1].strip().lower()
-                        parsed_ui = "ru" if val in ("ru", "rus", "russian") else "eng"
-                        continue
-                    if "=" in line:
-                        lang_name, gen_name = line.split("=", 1)
-                        lang_name = lang_name.strip()
-                        gen_name = gen_name.strip()
-                        if lang_name and gen_name:
-                            parsed_langs[lang_name] = gen_name
-                if parsed_langs:
-                    return parsed_langs, parsed_ui
-            except OSError:
-                pass
-    return {"cpp": "genCpp"}, ui_lang
-
-
-def _save_ide_config(langs: dict[str, str], ui_lang: str) -> Path:
-    cfg_path = _get_writable_config_path()
-    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-    clean_ui = "ru" if ui_lang == "ru" else "eng"
-    lines = [f"{k} = {v}" for k, v in langs.items() if k.strip() and v.strip()]
-    if not lines:
-        lines = ["cpp = genCpp"]
-    lines.append(f"LANG: {clean_ui}")
-    cfg_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return cfg_path
+    _, ext = core.get_lang_meta(gen_module)
+    return ext or core.TARGET_EXT
 
 
 def _derive_lang_alias(pkg_name: str) -> str:
@@ -270,36 +169,11 @@ def _install_gen_from_zip(zip_path: Path, parent_win: tk.Misc, ui_lang: str = "e
             pkg_name = f"gen_{pkg_name}" if pkg_name else "genCustom"
 
         py_files: list[str] = []
-        embedded_alias: str | None = None
         for info in file_entries:
             parts = Path(info.filename).parts
             rel_parts = parts[1:] if strip_top_dir else parts
-            if not rel_parts:
-                continue
-            rel_name = "/".join(rel_parts)
-            if rel_name.endswith(".py"):
-                py_files.append(rel_name)
-            if len(rel_parts) == 1 and rel_parts[0].lower() in ("config", "config.txt", "manifest.txt"):
-                try:
-                    raw_meta = zf.read(info.filename).decode("utf-8", errors="ignore")
-                    for line in raw_meta.splitlines():
-                        s = line.strip()
-                        if not s or s.startswith(("#", "//")):
-                            continue
-                        if s.endswith(";"):
-                            s = s[:-1].strip()
-                        if ":" in s:
-                            k, v = s.split(":", 1)
-                            if k.strip().lower() == "name" and v.strip():
-                                embedded_alias = v.strip().strip('"').strip("'")
-                                break
-                        elif "=" in s:
-                            k, v = s.split("=", 1)
-                            if _clean_pkg_name(v) == pkg_name and k.strip():
-                                embedded_alias = k.strip()
-                                break
-                except Exception:
-                    pass
+            if rel_parts and rel_parts[-1].endswith(".py"):
+                py_files.append("/".join(rel_parts))
 
         if not py_files:
             raise ValueError(
@@ -349,16 +223,16 @@ def _install_gen_from_zip(zip_path: Path, parent_win: tk.Misc, ui_lang: str = "e
         if lang_sub.is_dir() and not (lang_sub / "__init__.py").exists():
             (lang_sub / "__init__.py").write_text("", encoding="utf-8")
 
-    alias = embedded_alias or _derive_lang_alias(pkg_name)
-    cur_langs, cur_ui = _load_ide_config()
+    meta_name, _ = core.get_lang_meta(pkg_name)
+    alias = meta_name if meta_name != pkg_name else _derive_lang_alias(pkg_name)
 
-    existing_for_pkg = next((k for k, v in cur_langs.items() if _clean_pkg_name(v) == pkg_name), None)
+    existing_for_pkg = next((k for k, v in core.LANG_PACKAGES.items() if _clean_pkg_name(v) == pkg_name), None)
     if existing_for_pkg:
         alias = existing_for_pkg
     else:
-        cur_langs[alias] = pkg_name
+        core.save_config_option(alias, pkg_name)
+        core.reload_app_config()
 
-    _save_ide_config(cur_langs, cur_ui)
     importlib.invalidate_caches()
     return alias, pkg_name
 
@@ -734,15 +608,8 @@ class SettingsWindow(tk.Toplevel):
 
     def _set_ui_lang(self, new_lang: str) -> None:
         self._ui_lang = "ru" if new_lang == "ru" else "eng"
-        cur_langs, _ = _load_ide_config()
-        try:
-            _save_ide_config(cur_langs, self._ui_lang)
-        except OSError as exc:
-            self.status_lbl.configure(
-                text=f"Ошибка сохранения: {exc}" if self._ui_lang == "ru" else f"Save error: {exc}",
-                fg=str(APP_THEMES[self._theme]["prompt_err"]),
-            )
-            return
+        core.save_config_option("LANG", self._ui_lang)
+        core.reload_app_config()
 
         self._refresh_texts()
         self._rebuild_packages_list()
@@ -803,7 +670,12 @@ class SCLTApp:
         self.root.minsize(720, 500)
         apply_window_icon(self.root)
 
-        self._theme = "light"
+        core.reload_app_config()
+        self.lang_map = dict(core.LANG_PACKAGES)
+        self.ui_lang = core.APP_CONFIG["LANG"]
+        self._theme = core.APP_CONFIG["THEME"]
+        self.selected_lang: str = next(iter(self.lang_map.keys()), "cpp")
+
         self.current: Path | None = None
         self.entries: list[Path] = []
         self._sidebar_visible = False
@@ -814,15 +686,12 @@ class SCLTApp:
         self._compiling = False
         self._running_external = False
 
-        self.lang_map, self.ui_lang = _load_ide_config()
-        self.selected_lang: str = next(iter(self.lang_map.keys()), "cpp")
-
         self.total_dir = Path(core.ensure_total()).resolve()
         self.current_dir = self.total_dir
 
         self._build_ui()
         self._bind_keys()
-        self._apply_theme("light")
+        self._apply_theme(self._theme)
         self._refresh_files()
         self._new_file(initial=True)
         self._log("Ready  •  F5 check  •  Ctrl+R run compiler  •  Ctrl+S save", kind="info")
@@ -964,7 +833,7 @@ class SCLTApp:
 
         self.editor = CodeEditor(self._body, theme=self._theme)
         self.editor.pack(side="left", fill="both", expand=True)
-        gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+        gen_module = self.lang_map.get(self.selected_lang, core.DEFAULT_GEN_MODULE)
         self.highlighter = _create_syntax_highlighter(gen_module, self.editor.text, theme=self._theme)
         self.highlighter.set_mode("sclt")
         self.editor.set_listener(self._on_edit)
@@ -975,20 +844,20 @@ class SCLTApp:
             self._active_popup = None
 
     def _reload_config(self) -> None:
-        fresh_map, fresh_lang = _load_ide_config()
-        if fresh_map:
-            self.lang_map = fresh_map
+        core.reload_app_config()
+        if core.LANG_PACKAGES:
+            self.lang_map = dict(core.LANG_PACKAGES)
             if self.selected_lang not in self.lang_map:
                 self.selected_lang = next(iter(self.lang_map.keys()), "cpp")
             self.lang_btn.configure(text=self.selected_lang)
-        self.ui_lang = fresh_lang
+        self.ui_lang = core.APP_CONFIG["LANG"]
 
     def on_settings_updated(self, switch_to_alias: str | None = None) -> None:
         self._reload_config()
         if switch_to_alias and switch_to_alias in self.lang_map:
             self._select_lang(switch_to_alias)
         else:
-            gen_name = self.lang_map.get(self.selected_lang, "genCpp")
+            gen_name = self.lang_map.get(self.selected_lang, core.DEFAULT_GEN_MODULE)
             if self._analysis_win is not None and self._analysis_win.winfo_exists():
                 self._analysis_win.set_context(gen_name, self.ui_lang, lang_alias=self.selected_lang)
 
@@ -1013,7 +882,7 @@ class SCLTApp:
             return
         self._reload_config()
 
-        gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+        gen_module = self.lang_map.get(self.selected_lang, core.DEFAULT_GEN_MODULE)
         pkg = _clean_pkg_name(gen_module)
         compilers = _load_compilers_config()
         compiler_exe = compilers.get(pkg, "").strip()
@@ -1078,7 +947,7 @@ class SCLTApp:
                 out_bin = src_path.with_suffix(out_suffix)
                 cmd = [str(compiler_path), str(src_path), "-o", str(out_bin)]
 
-            creationflags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+            creationflags = 0x08000000 if sys.platform == "win32" else 0
             try:
                 proc = subprocess.run(
                     cmd,
@@ -1099,7 +968,6 @@ class SCLTApp:
                 self.root.after(0, lambda: self._finish_external_run(False, err_out))
                 return
 
-            # Если это компилируемый язык (C/C++/Rust/Go и др.), запускаем собранный бинарник
             if out_bin is not None and out_bin.is_file():
                 try:
                     run_proc = subprocess.run(
@@ -1149,7 +1017,7 @@ class SCLTApp:
 
     def _copy_prompt(self, kind: str) -> None:
         self._reload_config()
-        gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+        gen_module = self.lang_map.get(self.selected_lang, core.DEFAULT_GEN_MODULE)
         try:
             prompt_text = _get_prompt_text(gen_module, self.ui_lang, kind)
         except Exception as exc:
@@ -1182,7 +1050,7 @@ class SCLTApp:
         self._reload_config()
         self.selected_lang = lang_name
         self.lang_btn.configure(text=lang_name)
-        gen_name = self.lang_map.get(lang_name, "genCpp")
+        gen_name = self.lang_map.get(lang_name, core.DEFAULT_GEN_MODULE)
 
         cur_mode = self._detect_hl_mode(self.editor.get_text())
         self.highlighter = _create_syntax_highlighter(gen_name, self.editor.text, theme=self._theme)
@@ -1196,9 +1064,9 @@ class SCLTApp:
 
     def _apply_theme(self, theme: str) -> None:
         self._close_popup()
-        self._theme = theme
-        t = APP_THEMES[theme]
-        self.theme_btn.configure(text="Light" if theme == "light" else "Dark")
+        self._theme = "dark" if theme == "dark" else "light"
+        t = APP_THEMES[self._theme]
+        self.theme_btn.configure(text="Light" if self._theme == "light" else "Dark")
 
         self.root.configure(bg=str(t["surface_bg"]))
         self.toolbar.configure(bg=str(t["toolbar_bg"]))
@@ -1257,17 +1125,19 @@ class SCLTApp:
         )
 
         self.editor.text.tag_configure("compile_anim", background=str(t["anim_line_bg"]))
-        self.editor.apply_theme(theme)
-        self.highlighter.apply_theme(theme)
-        apply_windows_titlebar(self.root, theme)
+        self.editor.apply_theme(self._theme)
+        self.highlighter.apply_theme(self._theme)
+        apply_windows_titlebar(self.root, self._theme)
 
         if self._analysis_win is not None and self._analysis_win.winfo_exists():
-            self._analysis_win.apply_theme(theme)
+            self._analysis_win.apply_theme(self._theme)
         if self._settings_win is not None and self._settings_win.winfo_exists():
-            self._settings_win.apply_theme(theme)
+            self._settings_win.apply_theme(self._theme)
 
     def toggle_theme(self) -> None:
-        self._apply_theme("dark" if self._theme == "light" else "light")
+        new_theme = "dark" if self._theme == "light" else "light"
+        core.save_config_option("THEME", new_theme)
+        self._apply_theme(new_theme)
 
     def toggle_sidebar(self) -> None:
         if self._sidebar_visible:
@@ -1326,7 +1196,7 @@ class SCLTApp:
             except ValueError:
                 rel = self.current.name
         else:
-            gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+            gen_module = self.lang_map.get(self.selected_lang, core.DEFAULT_GEN_MODULE)
             ext = _get_pkg_file_ext(gen_module)
             rel = f"untitled{ext}"
         star = " *" if self.editor.is_dirty() else ""
@@ -1406,7 +1276,7 @@ class SCLTApp:
         else:
             self.listbox.selection_clear(0, "end")
 
-        gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+        gen_module = self.lang_map.get(self.selected_lang, core.DEFAULT_GEN_MODULE)
         ext = _get_pkg_file_ext(gen_module)
         has_target = self._selected_entry() is not None
         items = [
@@ -1579,7 +1449,7 @@ class SCLTApp:
         self._refresh_files()
         self._update_title()
         if not initial:
-            gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+            gen_module = self.lang_map.get(self.selected_lang, core.DEFAULT_GEN_MODULE)
             ext = _get_pkg_file_ext(gen_module)
             self._log(f"New {ext} file (unsaved)", kind="info")
         self.editor.focus_text()
@@ -1589,7 +1459,7 @@ class SCLTApp:
 
     def action_save(self) -> bool:
         if self.current is None:
-            gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+            gen_module = self.lang_map.get(self.selected_lang, core.DEFAULT_GEN_MODULE)
             ext = _get_pkg_file_ext(gen_module)
             name = simpledialog.askstring(
                 "Save",
@@ -1623,7 +1493,7 @@ class SCLTApp:
         return True
 
     def _create_transpiler(self):
-        gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+        gen_module = self.lang_map.get(self.selected_lang, core.DEFAULT_GEN_MODULE)
         sclt = _load_lang_subpackage(gen_module, "parser")
         transpiler_cls = getattr(sclt, "SCLTTranspiler")
         try:
@@ -1716,6 +1586,7 @@ class SCLTApp:
         dst_lines = target_code.splitlines()
         total_steps = max(len(src_lines), len(dst_lines), 1)
         delay = max(12, min(45, 700 // total_steps))
+        was_undo = bool(self.editor.text.cget("undo"))
 
         def step(idx: int) -> None:
             if not self._compiling:
@@ -1725,7 +1596,7 @@ class SCLTApp:
                 tail = src_lines[idx + 1 :]
                 merged = "\n".join(head + tail)
 
-                self.editor.text.configure(state="normal")
+                self.editor.text.configure(state="normal", undo=False)
                 self.editor.text.delete("1.0", "end")
                 self.editor.text.insert("1.0", merged)
                 self.editor.text.tag_remove("compile_anim", "1.0", "end")
@@ -1736,10 +1607,19 @@ class SCLTApp:
 
                 self.root.after(delay, lambda: step(idx + 1))
             else:
-                self.editor.text.configure(state="normal")
+                self.editor.text.configure(state="normal", undo=False)
                 self.editor.text.tag_remove("compile_anim", "1.0", "end")
                 self.editor.text.delete("1.0", "end")
+                self.editor.text.insert("1.0", source_code)
+
+                self.editor.text.configure(undo=was_undo)
+                if was_undo:
+                    self.editor.text.edit_separator()
+                self.editor.text.delete("1.0", "end")
                 self.editor.text.insert("1.0", target_code)
+                if was_undo:
+                    self.editor.text.edit_separator()
+
                 self.highlighter.set_mode(hl_mode)
                 self.highlighter.refresh()
                 self._compiling = False
@@ -1773,7 +1653,7 @@ class SCLTApp:
         self._log(f"Compiling ({self.selected_lang}) line by line...", kind="info")
 
         name = self.current.stem if self.current else "program"
-        gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+        gen_module = self.lang_map.get(self.selected_lang, core.DEFAULT_GEN_MODULE)
         try:
             result = core.compile_sclt(
                 source_code,
@@ -1821,7 +1701,7 @@ class SCLTApp:
         self._log("Decompiling line by line...", kind="info")
 
         try:
-            gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+            gen_module = self.lang_map.get(self.selected_lang, core.DEFAULT_GEN_MODULE)
             scltd = _load_lang_subpackage(gen_module, "decompiler")
             decomp_cls = getattr(scltd, "SCLTDecompiler")
             try:
@@ -1870,9 +1750,11 @@ class SCLTApp:
                 self.root.after(850, finish_rollback)
 
         def finish_rollback() -> None:
-            self.editor.text.configure(state="normal")
+            was_undo = bool(self.editor.text.cget("undo"))
+            self.editor.text.configure(state="normal", undo=False)
             self.editor.text.delete("1.0", "end")
             self.editor.text.insert("1.0", backup_code)
+            self.editor.text.configure(undo=was_undo)
             self.highlighter.refresh()
             self._compiling = False
             self._update_title()
@@ -1883,7 +1765,7 @@ class SCLTApp:
     def action_Analysis(self) -> None:
         self._close_popup()
         self._reload_config()
-        gen_module = self.lang_map.get(self.selected_lang, "genCpp")
+        gen_module = self.lang_map.get(self.selected_lang, core.DEFAULT_GEN_MODULE)
         if self._analysis_win is not None and self._analysis_win.winfo_exists():
             self._analysis_win.set_context(gen_module, self.ui_lang, lang_alias=self.selected_lang)
             self._analysis_win.lift()

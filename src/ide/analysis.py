@@ -20,6 +20,7 @@ from .window import (
     SAVE_KEYS,
     apply_window_icon,
     apply_windows_titlebar,
+    center_window,
     ensure_runtime_sys_path,
 )
 
@@ -35,17 +36,7 @@ def _clean_pkg_name(gen_module: str) -> str:
     pkg = gen_module.strip()
     if pkg.endswith(".py"):
         pkg = pkg[:-3]
-    return pkg or "genCpp"
-
-
-def _get_writable_config_path() -> Path:
-    app_ide_cfg = core.get_app_dir() / "ide" / "config.txt"
-    if app_ide_cfg.exists():
-        return app_ide_cfg
-    local_cfg = Path(__file__).resolve().parent / "config.txt"
-    if local_cfg.exists() and not getattr(sys, "frozen", False):
-        return local_cfg
-    return app_ide_cfg
+    return pkg or core.DEFAULT_GEN_MODULE
 
 
 def _load_compilers_config() -> dict[str, str]:
@@ -73,45 +64,9 @@ def _load_compilers_config() -> dict[str, str]:
     return compilers
 
 
-def _read_pkg_ext(pkg_dir: Path) -> str | None:
-    for fname in ("config", "config.txt", "manifest.txt"):
-        cfg = pkg_dir / fname
-        if not cfg.is_file():
-            continue
-        try:
-            raw = cfg.read_text(encoding="utf-8", errors="ignore")
-        except OSError:
-            continue
-        for line in raw.splitlines():
-            s = line.strip()
-            if not s or s.startswith(("#", "//")):
-                continue
-            if s.endswith(";"):
-                s = s[:-1].strip()
-            if ":" in s:
-                k, v = s.split(":", 1)
-            elif "=" in s:
-                k, v = s.split("=", 1)
-            else:
-                continue
-            k = k.strip().lower()
-            v = v.strip().strip('"').strip("'")
-            if k in ("file", "ext", "extension") and v:
-                return v if v.startswith(".") else f".{v}"
-    return None
-
-
 def _get_pkg_file_ext(gen_module: str) -> str:
-    if hasattr(core, "get_lang_meta"):
-        _, ext = core.get_lang_meta(gen_module)
-        if ext:
-            return ext
-    pkg = _clean_pkg_name(gen_module)
-    for base in (core.get_app_dir(), Path(__file__).resolve().parent.parent, core.get_bundle_dir()):
-        ext = _read_pkg_ext(base / "langs" / pkg)
-        if ext:
-            return ext
-    return ".cpp"
+    _, ext = core.get_lang_meta(gen_module)
+    return ext or core.TARGET_EXT
 
 
 def _load_lang_subpackage(gen_module: str, role: str):
@@ -150,16 +105,16 @@ class AnalysisWindow(tk.Toplevel):
     def __init__(
         self,
         master: tk.Tk,
-        theme: str = "light",
-        gen_module: str = "genCpp",
-        ui_lang: str = "eng",
+        theme: str | None = None,
+        gen_module: str | None = None,
+        ui_lang: str | None = None,
         app=None,
     ) -> None:
         super().__init__(master)
         self._app = app
-        self._theme = theme
-        self._gen_module = gen_module
-        self._ui_lang = ui_lang
+        self._theme = theme or core.APP_CONFIG.get("THEME", "light")
+        self._gen_module = gen_module or core.DEFAULT_GEN_MODULE
+        self._ui_lang = ui_lang or core.APP_CONFIG.get("LANG", "eng")
         self._analyzing = False
         self._compiling = False
         self._running_external = False
@@ -172,6 +127,7 @@ class AnalysisWindow(tk.Toplevel):
         self.minsize(840, 520)
         self.transient(master)
         apply_window_icon(self)
+        center_window(self, 1160, 740)
 
         ui_font = FONTS["ui"]
         bold_font = FONTS["ui_bold"]
@@ -184,7 +140,6 @@ class AnalysisWindow(tk.Toplevel):
         self.toolbar = tk.Frame(self, height=40)
         self.toolbar.pack(side="top", fill="x")
 
-        # Левая группа: Analysis (запуск анализатора), Prompt, Clear
         self.btn_analysis_run = MinimalButton(
             self.toolbar, "Analysis", self._run_inspector, font=bold_font
         )
@@ -199,10 +154,9 @@ class AnalysisWindow(tk.Toplevel):
         btn_clear.pack(side="left", padx=2, pady=6)
         self._toolbar_buttons.append(btn_clear)
 
-        # Правая группа: Run (внешний компилятор) -> Settings -> lang -> Theme -> курсор
         self.theme_btn = MinimalButton(
             self.toolbar,
-            "Light" if theme == "light" else "Dark",
+            "Light" if self._theme == "light" else "Dark",
             self._toggle_theme,
             font=ui_font,
         )
@@ -210,9 +164,9 @@ class AnalysisWindow(tk.Toplevel):
         self._toolbar_buttons.append(self.theme_btn)
 
         cur_lang_alias = (
-            getattr(self._app, "selected_lang", _clean_pkg_name(gen_module))
+            getattr(self._app, "selected_lang", _clean_pkg_name(self._gen_module))
             if self._app is not None
-            else _clean_pkg_name(gen_module)
+            else _clean_pkg_name(self._gen_module)
         )
         self.lang_btn = MinimalButton(self.toolbar, cur_lang_alias, self._show_lang_menu, font=ui_font)
         self.lang_btn.pack(side="right", padx=2, pady=6)
@@ -281,7 +235,6 @@ class AnalysisWindow(tk.Toplevel):
         self.panes.columnconfigure(1, weight=1, uniform="cpp_col")
         self.panes.rowconfigure(0, weight=1)
 
-        # Левая панель: input cpp (Comp, Decomp, Run, Load)
         self.left_panel = tk.Frame(self.panes)
         self.left_panel.grid(row=0, column=0, sticky="nsew", padx=(0, 1))
         self.left_head = tk.Frame(self.left_panel, height=32)
@@ -325,13 +278,12 @@ class AnalysisWindow(tk.Toplevel):
         btn_comp_in.pack(side="right", padx=2, pady=3)
         self._pane_buttons.append(btn_comp_in)
 
-        self.input_editor = CodeEditor(self.left_panel, theme=theme)
+        self.input_editor = CodeEditor(self.left_panel, theme=self._theme)
         self.input_editor.pack(side="top", fill="both", expand=True)
-        self.input_hl = _create_syntax_highlighter(self._gen_module, self.input_editor.text, theme=theme)
+        self.input_hl = _create_syntax_highlighter(self._gen_module, self.input_editor.text, theme=self._theme)
         self.input_hl.set_mode("cpp")
         self.input_editor.set_listener(lambda: self._on_pane_edit(self.input_editor, self.input_hl))
 
-        # Правая панель: output cpp (только Run и Load)
         self.right_panel = tk.Frame(self.panes)
         self.right_panel.grid(row=0, column=1, sticky="nsew")
         self.right_head = tk.Frame(self.right_panel, height=32)
@@ -357,14 +309,14 @@ class AnalysisWindow(tk.Toplevel):
         btn_run_out.pack(side="right", padx=2, pady=3)
         self._pane_buttons.append(btn_run_out)
 
-        self.output_editor = CodeEditor(self.right_panel, theme=theme)
+        self.output_editor = CodeEditor(self.right_panel, theme=self._theme)
         self.output_editor.pack(side="top", fill="both", expand=True)
-        self.output_hl = _create_syntax_highlighter(self._gen_module, self.output_editor.text, theme=theme)
+        self.output_hl = _create_syntax_highlighter(self._gen_module, self.output_editor.text, theme=self._theme)
         self.output_hl.set_mode("cpp")
         self.output_editor.set_listener(lambda: self._on_pane_edit(self.output_editor, self.output_hl))
 
         self._bind_keys()
-        self.apply_theme(theme)
+        self.apply_theme(self._theme)
         self.after(20, lambda: apply_windows_titlebar(self, self._theme))
 
         init_msg = (
@@ -413,13 +365,14 @@ class AnalysisWindow(tk.Toplevel):
 
     def _save_pane_file(self, editor: CodeEditor, label: str) -> None:
         initial_dir = core.ensure_total()
+        ext = _get_pkg_file_ext(self._gen_module)
         title = f"Сохранить {label} cpp" if self._ui_lang == "ru" else f"Save {label} cpp"
         file_path = filedialog.asksaveasfilename(
             parent=self,
             title=title,
             initialdir=str(initial_dir),
-            initialfile=f"{label}.cpp",
-            defaultextension=".cpp",
+            initialfile=f"{label}{ext}",
+            defaultextension=ext,
             filetypes=[("C++ files", "*.cpp *.hpp *.h"), ("All files", "*.*")],
         )
         if not file_path:
@@ -438,7 +391,7 @@ class AnalysisWindow(tk.Toplevel):
             self._write_log(f"{err_lbl}: {exc}", kind="err")
 
     # =====================================================================
-    # ЗАПУСК ВНЕШНЕГО КОМПИЛЯТОРА (КАК В RED.PY)
+    # ЗАПУСК ВНЕШНЕГО КОМПИЛЯТОРА
     # =====================================================================
     def _run_compiler_for_editor(self, editor: CodeEditor, pane_tag: str) -> None:
         if self._analyzing or self._compiling or self._running_external:
@@ -587,6 +540,7 @@ class AnalysisWindow(tk.Toplevel):
         dst_lines = target_code.splitlines()
         total_steps = max(len(src_lines), len(dst_lines), 1)
         delay = max(12, min(45, 700 // total_steps))
+        was_undo = bool(self.input_editor.text.cget("undo"))
 
         def step(idx: int) -> None:
             if not self._compiling:
@@ -596,7 +550,7 @@ class AnalysisWindow(tk.Toplevel):
                 tail = src_lines[idx + 1 :]
                 merged = "\n".join(head + tail)
 
-                self.input_editor.text.configure(state="normal")
+                self.input_editor.text.configure(state="normal", undo=False)
                 self.input_editor.text.delete("1.0", "end")
                 self.input_editor.text.insert("1.0", merged)
                 self.input_editor.text.tag_remove("compile_anim", "1.0", "end")
@@ -607,10 +561,19 @@ class AnalysisWindow(tk.Toplevel):
 
                 self.after(delay, lambda: step(idx + 1))
             else:
-                self.input_editor.text.configure(state="normal")
+                self.input_editor.text.configure(state="normal", undo=False)
                 self.input_editor.text.tag_remove("compile_anim", "1.0", "end")
                 self.input_editor.text.delete("1.0", "end")
+                self.input_editor.text.insert("1.0", source_code)
+
+                self.input_editor.text.configure(undo=was_undo)
+                if was_undo:
+                    self.input_editor.text.edit_separator()
+                self.input_editor.text.delete("1.0", "end")
                 self.input_editor.text.insert("1.0", target_code)
+                if was_undo:
+                    self.input_editor.text.edit_separator()
+
                 self.input_hl.set_mode(hl_mode)
                 self.input_hl.refresh()
                 self._compiling = False
@@ -655,9 +618,11 @@ class AnalysisWindow(tk.Toplevel):
                 self.after(850, finish_rollback)
 
         def finish_rollback() -> None:
-            self.input_editor.text.configure(state="normal")
+            was_undo = bool(self.input_editor.text.cget("undo"))
+            self.input_editor.text.configure(state="normal", undo=False)
             self.input_editor.text.delete("1.0", "end")
             self.input_editor.text.insert("1.0", backup_code)
+            self.input_editor.text.configure(undo=was_undo)
             self.input_hl.refresh()
             self._compiling = False
             done_note = (
@@ -835,8 +800,9 @@ class AnalysisWindow(tk.Toplevel):
     def _toggle_theme(self) -> None:
         next_theme = "dark" if self._theme == "light" else "light"
         if self._app is not None:
-            self._app._apply_theme(next_theme)
+            self._app.toggle_theme()
         else:
+            core.save_config_option("THEME", next_theme)
             self.apply_theme(next_theme)
 
     # =====================================================================

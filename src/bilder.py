@@ -8,16 +8,16 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "SCLT"
-APP_VERSION = "1.0.1"
+APP_VERSION = "0.0.2"
 
 ENTRY_FILE = ROOT / "main.py"
 ICON_FILE = ROOT / "icon.ico"
 INSTALL_ICON_FILE = ROOT / "install.ico"
+FONT_ZIP_FILE = ROOT / "JetBrainsMono-2.304.zip"
 LANGS_DIR = ROOT / "langs"
 IDE_DIR = ROOT / "ide"
 TOTAL_DIR = ROOT / "total"
 EXTENSION_DIR = ROOT / "extension"
-CONFIG_FILE = IDE_DIR / "config.txt"
 COMPILERS_FILE = IDE_DIR / "compilers.txt"
 
 WORK_DIR = ROOT / "_build_tmp"
@@ -26,7 +26,11 @@ PAYLOAD_ZIP = WORK_DIR / "payload.zip"
 INSTALLER_SCRIPT = WORK_DIR / "installer_gui.py"
 FINAL_INSTALLER = ROOT / f"{APP_NAME}_Setup_{APP_VERSION}.exe"
 
-DEFAULT_CONFIG_TEXT = "cpp = genCpp\nLANG: eng\n"
+DEFAULT_CONFIG_TEXT = (
+    "cpp: genCpp\n"
+    "LANG: eng\n"
+    "THEME: light\n"
+)
 
 
 def ensure_pyinstaller() -> None:
@@ -45,7 +49,6 @@ def collect_ide_hidden_imports() -> list[str]:
         "ide.red",
         "ide.analysis",
         "ide.editor",
-        "ide.highlighter",
     ]
     if IDE_DIR.is_dir():
         for py_file in sorted(IDE_DIR.glob("*.py")):
@@ -79,11 +82,86 @@ def collect_lang_hidden_imports() -> list[str]:
     return imports
 
 
+def find_source_config() -> Path | None:
+    """Ищет актуальный config.txt в ide/ или корне проекта."""
+    candidates = (
+        IDE_DIR / "config.txt",
+        ROOT / "config.txt",
+        IDE_DIR / "config",
+        ROOT / "config",
+    )
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
 def ensure_source_ide_config() -> Path:
+    """Гарантирует наличие актуального config.txt с параметрами LANG и THEME."""
     IDE_DIR.mkdir(parents=True, exist_ok=True)
-    if not CONFIG_FILE.exists():
-        CONFIG_FILE.write_text(DEFAULT_CONFIG_TEXT, encoding="utf-8")
-    return CONFIG_FILE
+    target_cfg = IDE_DIR / "config.txt"
+    existing = find_source_config()
+
+    if existing is None:
+        target_cfg.write_text(DEFAULT_CONFIG_TEXT, encoding="utf-8")
+        return target_cfg
+
+    raw = existing.read_text(encoding="utf-8", errors="ignore")
+    lines = raw.splitlines()
+    has_lang = any(
+        line.strip().lower().startswith(("lang:", "lang=", '"lang"', "'lang'"))
+        for line in lines
+    )
+    has_theme = any(
+        line.strip().lower().startswith(("theme:", "theme=", '"theme"', "'theme'"))
+        for line in lines
+    )
+
+    if not has_lang or not has_theme:
+        insert_idx = 0
+        for idx, line in enumerate(lines):
+            s = line.strip()
+            if s.startswith(('"light"', "'light'", '"dark"', "'dark'")):
+                break
+            if s:
+                insert_idx = idx + 1
+        if not has_lang:
+            lines.insert(insert_idx, "LANG: eng")
+            insert_idx += 1
+        if not has_theme:
+            lines.insert(insert_idx, "THEME: light")
+        raw = "\n".join(lines).rstrip() + "\n"
+
+    target_cfg.write_text(raw, encoding="utf-8")
+    return target_cfg
+
+
+def extract_jetbrains_fonts(target_dir: Path) -> int:
+    """Извлекает .ttf/.otf файлы JetBrains Mono из JetBrainsMono-2.304.zip в папку fonts/ бандла."""
+    if not FONT_ZIP_FILE.is_file():
+        print(f"[WARN] Font archive not found: {FONT_ZIP_FILE}")
+        return 0
+
+    dst_fonts = target_dir / "fonts"
+    dst_fonts.mkdir(parents=True, exist_ok=True)
+    extracted = 0
+
+    with zipfile.ZipFile(FONT_ZIP_FILE, "r") as zf:
+        for member in zf.infolist():
+            if member.is_dir():
+                continue
+            member_path = Path(member.filename)
+            if "__MACOSX" in member_path.parts or member_path.name.startswith("."):
+                continue
+            if member_path.suffix.lower() not in (".ttf", ".otf"):
+                continue
+            out_file = dst_fonts / member_path.name
+            with zf.open(member, "r") as src, open(out_file, "wb") as dst:
+                shutil.copyfileobj(src, dst)
+            extracted += 1
+
+    print(f"[OK] Extracted {extracted} JetBrains Mono font files into bundle.")
+    return extracted
 
 
 def prepare_bundle_files(target_dir: Path) -> None:
@@ -122,11 +200,14 @@ def prepare_bundle_files(target_dir: Path) -> None:
             else:
                 shutil.copy2(item, dst_item)
 
-    # 3. Конфиги IDE (ide/config.txt и ide/compilers.txt)
+    # 3. Конфиги IDE: единый источник истины — ide/config.txt (без дубля в корне, чтобы не возникало рассинхрона)
     dst_ide = target_dir / "ide"
     dst_ide.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src_cfg, dst_ide / "config.txt")
-    shutil.copy2(src_cfg, target_dir / "config.txt")
+
+    root_dup_cfg = target_dir / "config.txt"
+    if root_dup_cfg.exists():
+        root_dup_cfg.unlink()
 
     dst_compilers = dst_ide / "compilers.txt"
     if COMPILERS_FILE.is_file():
@@ -149,6 +230,9 @@ def prepare_bundle_files(target_dir: Path) -> None:
     if ICON_FILE.is_file():
         shutil.copy2(ICON_FILE, target_dir / "icon.ico")
 
+    # 6. Шрифты JetBrains Mono из архива
+    extract_jetbrains_fonts(target_dir)
+
 
 def pack_payload_zip(bundle_dir: Path, zip_path: Path) -> None:
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
@@ -170,6 +254,7 @@ import sys
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox
+import winreg
 import zipfile
 
 APP_NAME = "{APP_NAME}"
@@ -216,6 +301,64 @@ def _default_install_dir() -> Path:
     return Path.home() / APP_NAME
 
 
+def _install_fonts_windows(fonts_dir: Path) -> int:
+    """Устанавливает шрифты .ttf/.otf для текущего пользователя Windows без прав администратора."""
+    if sys.platform != "win32" or not fonts_dir.is_dir():
+        return 0
+
+    local_app = os.environ.get("LOCALAPPDATA")
+    if not local_app:
+        return 0
+
+    user_fonts_dir = Path(local_app) / "Microsoft" / "Windows" / "Fonts"
+    user_fonts_dir.mkdir(parents=True, exist_ok=True)
+
+    reg_path = r"Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"
+    installed = 0
+
+    try:
+        key = winreg.CreateKey(winreg.HKEY_CURRENT_USER, reg_path)
+    except OSError:
+        key = None
+
+    try:
+        for font_file in sorted(fonts_dir.iterdir()):
+            if not font_file.is_file() or font_file.suffix.lower() not in (".ttf", ".otf"):
+                continue
+            dest_font = user_fonts_dir / font_file.name
+            try:
+                shutil.copy2(font_file, dest_font)
+            except OSError:
+                if not dest_font.exists():
+                    continue
+
+            try:
+                ctypes.windll.gdi32.AddFontResourceW(str(dest_font))
+            except Exception:
+                pass
+
+            if key is not None:
+                font_type = "TrueType" if dest_font.suffix.lower() == ".ttf" else "OpenType"
+                reg_name = f"{{dest_font.stem}} ({{font_type}})"
+                try:
+                    winreg.SetValueEx(key, reg_name, 0, winreg.REG_SZ, str(dest_font))
+                except OSError:
+                    pass
+
+            installed += 1
+    finally:
+        if key is not None:
+            winreg.CloseKey(key)
+
+    if installed > 0:
+        try:
+            ctypes.windll.user32.SendMessageTimeoutW(0xFFFF, 0x001D, 0, 0, 0x0002, 1000, None)
+        except Exception:
+            pass
+
+    return installed
+
+
 def _create_shortcut_windows(target_exe: Path, shortcut_path: Path, work_dir: Path, icon_path: Path | None) -> None:
     shortcut_path.parent.mkdir(parents=True, exist_ok=True)
     icon_loc = str(icon_path) if (icon_path and icon_path.exists()) else str(target_exe)
@@ -251,9 +394,11 @@ class SetupWizard(tk.Tk):
         _apply_installer_icon(self)
 
         self.dir_var = tk.StringVar(value=str(_default_install_dir()))
+        self.fonts_var = tk.BooleanVar(value=True)
         self.desktop_var = tk.BooleanVar(value=True)
         self.startmenu_var = tk.BooleanVar(value=True)
         self.launch_var = tk.BooleanVar(value=True)
+        self.keep_config_var = tk.BooleanVar(value=True)
         self._installing = False
 
         root_frm = tk.Frame(self, bg="#1c1c1c")
@@ -270,7 +415,7 @@ class SetupWizard(tk.Tk):
 
         tk.Label(
             root_frm,
-            text="Будут установлены: SCLT.exe, total, extension, langs и настройки IDE.",
+            text="Будут установлены: SCLT.exe, шрифт JetBrains Mono, total, extension, langs и настройки IDE.",
             font=("Segoe UI", 9),
             bg="#1c1c1c",
             fg="#9ca3af",
@@ -325,6 +470,8 @@ class SetupWizard(tk.Tk):
         opts.pack(fill="x", pady=(0, 14))
 
         for var, label in (
+            (self.fonts_var, "Установить шрифт JetBrains Mono в систему"),
+            (self.keep_config_var, "Сохранить существующий config.txt при обновлении"),
             (self.desktop_var, "Создать ярлык на Рабочем столе"),
             (self.startmenu_var, "Добавить в меню Пуск"),
             (self.launch_var, "Запустить SCLT после установки"),
@@ -377,7 +524,7 @@ class SetupWizard(tk.Tk):
 
         self.update_idletasks()
         w = max(560, self.winfo_reqwidth())
-        h = max(360, self.winfo_reqheight())
+        h = max(410, self.winfo_reqheight())
         sw = self.winfo_screenwidth()
         sh = self.winfo_screenheight()
         self.geometry(f"{{w}}x{{h}}+{{max(0, (sw - w) // 2)}}+{{max(0, (sh - h) // 2)}}")
@@ -410,6 +557,7 @@ class SetupWizard(tk.Tk):
             return
 
         target_dir = Path(raw_dir)
+        keep_existing_cfg = bool(self.keep_config_var.get())
         self._installing = True
         self.install_btn.configure(state="disabled")
         self.browse_btn.configure(state="disabled")
@@ -423,18 +571,34 @@ class SetupWizard(tk.Tk):
                     raise FileNotFoundError(f"Архив данных не найден: {{payload_zip}}")
 
                 target_dir.mkdir(parents=True, exist_ok=True)
+                # Удаляем возможный старый дубль config.txt в корне установки от предыдущей версии
+                old_root_cfg = target_dir / "config.txt"
+                if old_root_cfg.is_file() and (target_dir / "ide" / "config.txt").is_file():
+                    try:
+                        old_root_cfg.unlink()
+                    except OSError:
+                        pass
+
                 with zipfile.ZipFile(payload_zip, "r") as zf:
                     for member in zf.infolist():
                         if member.is_dir():
                             continue
-                        dest = target_dir / Path(member.filename)
+                        rel_path = Path(member.filename)
+                        dest = target_dir / rel_path
                         dest.parent.mkdir(parents=True, exist_ok=True)
-                        if dest.exists() and (
-                            dest.parts[-2:-1] == ("total",) or dest.name == "compilers.txt"
-                        ):
-                            continue
+
+                        if dest.exists():
+                            if dest.parts[-2:-1] == ("total",) or dest.name == "compilers.txt":
+                                continue
+                            if keep_existing_cfg and dest.name == "config.txt" and dest.parts[-2:-1] == ("ide",):
+                                continue
+
                         with zf.open(member, "r") as src, open(dest, "wb") as dst:
                             shutil.copyfileobj(src, dst)
+
+                if sys.platform == "win32" and self.fonts_var.get():
+                    self.after(0, lambda: self.status_lbl.configure(text="Установка шрифта JetBrains Mono...", fg="#60a5fa"))
+                    _install_fonts_windows(target_dir / "fonts")
 
                 exe_path = target_dir / f"{{APP_NAME}}.exe"
                 ico_path = target_dir / "icon.ico"
@@ -547,7 +711,8 @@ def build() -> None:
         cmd_app.extend(["--icon", str(ICON_FILE)])
         cmd_app.extend(["--add-data", f"{ICON_FILE};."])
 
-    cmd_app.extend(["--add-data", f"{src_cfg};."])
+    # Встраиваем актуальный config.txt только в ide/ внутри _MEIPASS как резервный шаблон,
+    # основной рабочий config.txt распаковывается инсталлятором в <InstallDir>/ide/config.txt
     cmd_app.extend(["--add-data", f"{src_cfg};ide"])
     if LANGS_DIR.is_dir():
         cmd_app.extend(["--add-data", f"{LANGS_DIR};langs"])
@@ -563,7 +728,7 @@ def build() -> None:
         if not built_app.is_file():
             raise RuntimeError(f"Failed to build {APP_NAME}.exe")
 
-        print("=== [2/3] Packing SCLT.exe + total + extension + langs ===")
+        print("=== [2/3] Packing SCLT.exe + JetBrains Mono + total + extension + langs ===")
         prepare_bundle_files(BUNDLE_DIR)
         pack_payload_zip(BUNDLE_DIR, PAYLOAD_ZIP)
         write_installer_script(INSTALLER_SCRIPT)
