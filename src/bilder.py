@@ -32,6 +32,59 @@ DEFAULT_CONFIG_TEXT = (
     "THEME: light\n"
 )
 
+# Тяжёлые стандартные модули, не нужные инсталлятору (экономит ~4-6 МБ)
+SETUP_EXCLUDES = [
+    "unittest",
+    "pydoc",
+    "doctest",
+    "test",
+    "email",
+    "http",
+    "urllib",
+    "xml",
+    "xmlrpc",
+    "ssl",
+    "_ssl",
+    "sqlite3",
+    "ftplib",
+    "imaplib",
+    "poplib",
+    "smtplib",
+    "telnetlib",
+    "asyncio",
+    "multiprocessing",
+    "concurrent",
+    "difflib",
+    "pdb",
+    "numpy",
+    "pandas",
+    "PIL",
+]
+
+# Базовые исключения для основного приложения (не затрагивающие tkinter/stdlib IDE)
+APP_EXCLUDES = [
+    "unittest",
+    "pydoc",
+    "doctest",
+    "test",
+    "sqlite3",
+    "pdb",
+    "numpy",
+    "pandas",
+    "matplotlib",
+    "scipy",
+    "torch",
+]
+
+# Оставляем только базовые начертания шрифта вместо всех 30+ вариантов из архива
+ESSENTIAL_FONT_NAMES = {
+    "jetbrainsmono-regular.ttf",
+    "jetbrainsmono-bold.ttf",
+    "jetbrainsmono-italic.ttf",
+    "jetbrainsmono-bolditalic.ttf",
+    "jetbrainsmono-medium.ttf",
+}
+
 
 def ensure_pyinstaller() -> None:
     try:
@@ -137,7 +190,7 @@ def ensure_source_ide_config() -> Path:
 
 
 def extract_jetbrains_fonts(target_dir: Path) -> int:
-    """Извлекает .ttf/.otf файлы JetBrains Mono из JetBrainsMono-2.304.zip в папку fonts/ бандла."""
+    """Извлекает только основные .ttf начертания JetBrains Mono из архива (экономит ~10 МБ)."""
     if not FONT_ZIP_FILE.is_file():
         print(f"[WARN] Font archive not found: {FONT_ZIP_FILE}")
         return 0
@@ -153,14 +206,17 @@ def extract_jetbrains_fonts(target_dir: Path) -> int:
             member_path = Path(member.filename)
             if "__MACOSX" in member_path.parts or member_path.name.startswith("."):
                 continue
-            if member_path.suffix.lower() not in (".ttf", ".otf"):
+            # Берём только основные начертания, исключая Variable и десятки лишних весов
+            if member_path.name.lower() not in ESSENTIAL_FONT_NAMES:
                 continue
             out_file = dst_fonts / member_path.name
+            if out_file.exists():
+                continue
             with zf.open(member, "r") as src, open(out_file, "wb") as dst:
                 shutil.copyfileobj(src, dst)
             extracted += 1
 
-    print(f"[OK] Extracted {extracted} JetBrains Mono font files into bundle.")
+    print(f"[OK] Extracted {extracted} essential JetBrains Mono font files into bundle.")
     return extracted
 
 
@@ -200,7 +256,7 @@ def prepare_bundle_files(target_dir: Path) -> None:
             else:
                 shutil.copy2(item, dst_item)
 
-    # 3. Конфиги IDE: единый источник истины — ide/config.txt (без дубля в корне, чтобы не возникало рассинхрона)
+    # 3. Конфиги IDE: единый источник истины — ide/config.txt
     dst_ide = target_dir / "ide"
     dst_ide.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src_cfg, dst_ide / "config.txt")
@@ -235,7 +291,8 @@ def prepare_bundle_files(target_dir: Path) -> None:
 
 
 def pack_payload_zip(bundle_dir: Path, zip_path: Path) -> None:
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+    # Максимальный уровень сжатия compresslevel=9
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for file_path in sorted(bundle_dir.rglob("*")):
             if file_path.is_file():
                 arcname = file_path.relative_to(bundle_dir).as_posix()
@@ -571,7 +628,6 @@ class SetupWizard(tk.Tk):
                     raise FileNotFoundError(f"Архив данных не найден: {{payload_zip}}")
 
                 target_dir.mkdir(parents=True, exist_ok=True)
-                # Удаляем возможный старый дубль config.txt в корне установки от предыдущей версии
                 old_root_cfg = target_dir / "config.txt"
                 if old_root_cfg.is_file() and (target_dir / "ide" / "config.txt").is_file():
                     try:
@@ -674,7 +730,7 @@ def build() -> None:
         sys.exit(1)
 
     ensure_pyinstaller()
-    src_cfg = ensure_source_ide_config()
+    ensure_source_ide_config()
 
     cleanup_artifacts()
     if FINAL_INSTALLER.exists():
@@ -706,18 +762,15 @@ def build() -> None:
     ]
     for mod in hidden_imports:
         cmd_app.extend(["--hidden-import", mod])
+    for excl in APP_EXCLUDES:
+        cmd_app.extend(["--exclude-module", excl])
 
     if ICON_FILE.is_file():
         cmd_app.extend(["--icon", str(ICON_FILE)])
         cmd_app.extend(["--add-data", f"{ICON_FILE};."])
 
-    # Встраиваем актуальный config.txt только в ide/ внутри _MEIPASS как резервный шаблон,
-    # основной рабочий config.txt распаковывается инсталлятором в <InstallDir>/ide/config.txt
-    cmd_app.extend(["--add-data", f"{src_cfg};ide"])
-    if LANGS_DIR.is_dir():
-        cmd_app.extend(["--add-data", f"{LANGS_DIR};langs"])
-    if IDE_DIR.is_dir():
-        cmd_app.extend(["--add-data", f"{IDE_DIR};ide"])
+    # Не дублируем langs/ и ide/ через --add-data внутри SCLT.exe,
+    # так как они уже упакованы в payload.zip и лежат рядом с SCLT.exe.
     cmd_app.append(str(ENTRY_FILE))
 
     try:
@@ -754,6 +807,8 @@ def build() -> None:
             "--name",
             FINAL_INSTALLER.stem,
         ]
+        for excl in SETUP_EXCLUDES:
+            cmd_setup.extend(["--exclude-module", excl])
         if setup_icon.is_file():
             cmd_setup.extend(["--icon", str(setup_icon)])
             cmd_setup.extend(["--add-data", f"{setup_icon};."])
@@ -764,7 +819,8 @@ def build() -> None:
         cleanup_artifacts()
 
     if FINAL_INSTALLER.is_file():
-        print(f"\n[OK] Standalone Windows installer ready: {FINAL_INSTALLER}")
+        size_mb = FINAL_INSTALLER.stat().st_size / (1024 * 1024)
+        print(f"\n[OK] Standalone Windows installer ready: {FINAL_INSTALLER} ({size_mb:.2f} MB)")
     else:
         print("Installer build failed.")
         sys.exit(1)
