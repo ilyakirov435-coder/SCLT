@@ -9,9 +9,6 @@
 [![License](https://img.shields.io/badge/license-mit--no--claude-ffcc00?labelColor=aa0044)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows-ffcc00?labelColor=aa0044)]()
 [![Status](https://img.shields.io/badge/status-active-ffcc00?labelColor=aa0044)]()
-
-![SCLT Lang](assets/image.svg)
-
 </div>
 
 ---
