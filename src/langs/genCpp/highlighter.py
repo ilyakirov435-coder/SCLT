@@ -27,8 +27,8 @@ SYNTAX_THEMES = {
 
 COLORS = SYNTAX_THEMES["light"]
 
-_STRING_RE = re.compile(r'f?"(?:[^"\\\n]|\\.)*"?|f?\'(?:[^\'\\\n]|\\.)*\'?')
-_NUMBER_RE = re.compile(r"(?<![A-Za-z0-9_-])(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?)(?![A-Za-z0-9_-])")
+_STRING_PAT = r'f?"(?:[^"\\\n]|\\.)*"?|f?\'(?:[^\'\\\n]|\\.)*\'?'
+_NUMBER_PAT = r"(?<![A-Za-z0-9_-])(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d+)?)(?![A-Za-z0-9_-])"
 _TASK_RE = re.compile(
     r"\[(?:AI_TASK|AI_CONTEXT|AI_EVAL|MEMORY_RULE|SCLT_ABSTRACT|SCLT_CONDITION|"
     r"SCLT_ACTION|SCLT_ACTION_RAW|SCLT_FUNC_INHERIT|SCLT_FUNC_INHERIT_PART|"
@@ -45,50 +45,31 @@ _SCLT_BUILTINS = (
     "abs|fmod|ceil|floor|round|trunc|gcd|lcm|clamp|fma"
 )
 
-SCLT_PATTERNS = [
-    ("number", _NUMBER_RE),
-    ("cast", re.compile(rf"{_WB_L}(?:{_SCLT_BUILTINS})(?=\s*\()|{_WB_L}(?:Vec2|Vec3){_WB_R}")),
-    (
-        "keyword",
-        re.compile(
-            rf"{_WB_L}(?:abstract|func|trigger|if|elif|else|for|while|in|break|continue|return|"
-            rf"and|or|not|print|input|true|false|take|const|stack){_WB_R}"
-        ),
-    ),
-    (
-        "directive",
-        re.compile(
-            rf"@[A-Za-z_][A-Za-z0-9_-]*|{_WB_L}(?:alloc|free|import|from|ALLOC|FREE){_WB_R}"
-        ),
-    ),
-    ("string", _STRING_RE),
-    ("comment", re.compile(r"(?://|#)[^\n]*")),
-    ("task", _TASK_RE),
-]
+# Единый токенизатор для SCLT: строки и комментарии разбираются за один проход без взаимного наложения
+SCLT_TOKEN_RE = re.compile(
+    rf"(?P<string>{_STRING_PAT})"
+    rf"|(?P<comment>(?://|#)[^\n]*)"
+    rf"|(?P<number>{_NUMBER_PAT})"
+    rf"|(?P<directive>@[A-Za-z_][A-Za-z0-9_-]*|{_WB_L}(?:alloc|free|import|from|ALLOC|FREE){_WB_R})"
+    rf"|(?P<keyword>{_WB_L}(?:abstract|func|trigger|if|elif|else|for|while|in|break|continue|return|"
+    rf"and|or|not|print|input|true|false|take|const|stack){_WB_R})"
+    rf"|(?P<cast>{_WB_L}(?:{_SCLT_BUILTINS})(?=\s*\()|{_WB_L}(?:Vec2|Vec3){_WB_R})"
+)
 
-CPP_PATTERNS = [
-    ("number", _NUMBER_RE),
-    (
-        "keyword",
-        re.compile(
-            r"\b(?:int|double|float|bool|void|auto|const|constexpr|return|if|else|while|for|"
-            r"switch|case|break|continue|true|false|namespace|using|struct|class|"
-            r"template|typename|static_cast|new|delete|nullptr|include)\b"
-        ),
-    ),
-    ("directive", re.compile(r"^[ \t]*#\w+", re.M)),
-    (
-        "cast",
-        re.compile(
-            r"\bstd\b|\b(?:to_string|stoi|stod|cout|cin|endl|string|string_view|"
-            r"vector|array|fstream|filesystem|Vec2|Vec3|"
-            r"pow|sqrt|cbrt|hypot|exp|exp2|log|log10|log2|abs|fmod|ceil|floor|round|trunc|gcd|lcm|clamp|fma)\b"
-        ),
-    ),
-    ("string", _STRING_RE),
-    ("comment", re.compile(r"/\*[\s\S]*?\*/|//[^\n]*")),
-    ("task", _TASK_RE),
-]
+# Единый токенизатор для C++
+CPP_TOKEN_RE = re.compile(
+    rf"(?P<string>{_STRING_PAT})"
+    rf"|(?P<comment>/\*[\s\S]*?\*/|//[^\n]*)"
+    rf"|(?P<directive>^[ \t]*#\w+)"
+    rf"|(?P<number>{_NUMBER_PAT})"
+    rf"|(?P<keyword>\b(?:int|double|float|bool|void|auto|const|constexpr|return|if|else|while|for|"
+    rf"switch|case|break|continue|true|false|namespace|using|struct|class|"
+    rf"template|typename|static_cast|new|delete|nullptr|include)\b)"
+    rf"|(?P<cast>\bstd\b|\b(?:to_string|stoi|stod|cout|cin|endl|string|string_view|"
+    rf"vector|array|fstream|filesystem|Vec2|Vec3|"
+    rf"pow|sqrt|cbrt|hypot|exp|exp2|log|log10|log2|abs|fmod|ceil|floor|round|trunc|gcd|lcm|clamp|fma)\b)",
+    re.M,
+)
 
 
 class SyntaxHighlighter:
@@ -97,7 +78,7 @@ class SyntaxHighlighter:
     def __init__(self, text: tk.Text, theme: str = "light") -> None:
         self.text = text
         self._theme = theme
-        self._patterns = SCLT_PATTERNS
+        self._token_re = SCLT_TOKEN_RE
         self._job = None
         self.apply_theme(theme)
 
@@ -106,12 +87,11 @@ class SyntaxHighlighter:
         palette = SYNTAX_THEMES[theme]
         for tag, color in palette.items():
             self.text.tag_configure(tag, foreground=color)
-        self.text.tag_raise("string")
-        self.text.tag_raise("comment")
+        # task подсвечивается поверх комментариев (маркеры [AI_TASK: ...] и т.д.)
         self.text.tag_raise("task")
 
     def set_mode(self, mode: str) -> None:
-        self._patterns = CPP_PATTERNS if mode == "cpp" else SCLT_PATTERNS
+        self._token_re = CPP_TOKEN_RE if mode == "cpp" else SCLT_TOKEN_RE
         self.refresh()
 
     def schedule(self) -> None:
@@ -124,6 +104,18 @@ class SyntaxHighlighter:
         src = self.text.get("1.0", "end-1c")
         for tag in SYNTAX_THEMES[self._theme]:
             self.text.tag_remove(tag, "1.0", "end")
-        for tag, pattern in self._patterns:
-            for m in pattern.finditer(src):
-                self.text.tag_add(tag, f"1.0+{m.start()}c", f"1.0+{m.end()}c")
+
+        for m in self._token_re.finditer(src):
+            tag = m.lastgroup
+            if not tag:
+                continue
+            start, end = m.span()
+            self.text.tag_add(tag, f"1.0+{start}c", f"1.0+{end}c")
+
+            # Внутри комментариев дополнительно подсвечиваем служебные маркеры [AI_TASK: ...], [SCLT_...]
+            if tag == "comment":
+                comment_text = m.group()
+                for tm in _TASK_RE.finditer(comment_text):
+                    t_start = start + tm.start()
+                    t_end = start + tm.end()
+                    self.text.tag_add("task", f"1.0+{t_start}c", f"1.0+{t_end}c")
