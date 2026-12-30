@@ -29,6 +29,5 @@ It lets you define architecture, abstract actions, stack/heap memory ownership r
 
 Includes: `SCLT.exe`, `total/`, `extension/`, `langs/`, IDE configs
 
-[![Download](https://img.shields.io/badge/Download-SCLT_Setup.exe-blue?style=for-the-badge)](https://github.com/ilyakirov435-coder/SCLT/blob/main/release/SCLT_Setup_1.0.2.exe)
-
+[![Download](https://img.shields.io/badge/Download-SCLT_Setup.exe-blue?style=for-the-badge)](https://github.com/ilyakirov435-coder/SCLT/blob/main/release/SCLT_Setup_0.0.2.exe)
 
