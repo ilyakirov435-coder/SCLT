@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from ide.window import SCLTApp
+from ide.mine_ide import SCLTApp
 
 
 def main() -> None:

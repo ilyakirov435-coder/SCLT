@@ -35,9 +35,7 @@ TOTAL_DIR = get_app_dir() / "total"
 SOURCE_EXT = ".cpp"
 TARGET_EXT = ".cpp"
 
-# =====================================================================
 # БАЗОВЫЕ НАСТРОЙКИ И ПАЛИТРЫ ПО УМОЛЧАНИЮ
-# =====================================================================
 DEFAULT_THEMES: dict[str, dict[str, str | int]] = {
     "light": {
         "toolbar_bg": "#ffffff",
@@ -424,15 +422,24 @@ class DecompileResult:
     prompt_path: Path | None = None
 
 
-def _load_parser_module(gen_module: str):
-    _ensure_sys_path()
-    pkg = gen_module.strip()
+def _clean_pkg(gen_module: str | None) -> str:
+    pkg = (gen_module or DEFAULT_GEN_MODULE).strip()
     if pkg.endswith(".py"):
         pkg = pkg[:-3]
-    if not pkg:
-        pkg = DEFAULT_GEN_MODULE
+    return pkg or DEFAULT_GEN_MODULE
 
-    for mod_path in (f"langs.{pkg}.lang.parser", f"langs.{pkg}.parser", f"langs.{pkg}"):
+
+def _load_parser_module(gen_module: str):
+    _ensure_sys_path()
+    pkg = _clean_pkg(gen_module)
+
+    for mod_path in (
+        f"langs.{pkg}.lang.main_parser",
+        f"langs.{pkg}.lang.parser",
+        f"langs.{pkg}.main_parser",
+        f"langs.{pkg}.parser",
+        f"langs.{pkg}",
+    ):
         try:
             mod = importlib.import_module(mod_path)
             if hasattr(mod, "SCLTTranspiler"):
@@ -440,6 +447,48 @@ def _load_parser_module(gen_module: str):
         except ImportError:
             continue
     raise ImportError(f"Модуль 'parser' с классом 'SCLTTranspiler' не найден в пакете 'langs.{pkg}'.")
+
+
+def _load_sim_module(gen_module: str | None = None):
+    _ensure_sys_path()
+    pkg = _clean_pkg(gen_module)
+
+    for mod_path in (
+        f"langs.{pkg}.lang.parser.main_sim",
+        f"langs.{pkg}.lang.main_sim",
+        f"langs.{pkg}.lang.parser.simulation",
+        f"langs.{pkg}.lang.simulation",
+        f"langs.{pkg}.main_sim",
+    ):
+        try:
+            mod = importlib.import_module(mod_path)
+            if hasattr(mod, "simulate_dsl") or hasattr(mod, "DSLSimulator"):
+                return mod
+        except ImportError:
+            continue
+    raise ImportError(f"Модуль симуляции DSL не найден в пакете 'langs.{pkg}'.")
+
+
+def run_dsl_simulation(
+    source_code: str,
+    gen_module: str | None = None,
+    lang: str | None = None,
+    input_fn=None,
+    output_fn=None,
+    stop_event=None,
+):
+    """Запускает симуляцию DSL через модуль main_sim выбранного языкового пакета."""
+    active_gen = _clean_pkg(gen_module)
+    active_lang = lang or DEFAULT_LANG
+    sim_mod = _load_sim_module(active_gen)
+    simulate_fn = getattr(sim_mod, "simulate_dsl")
+    return simulate_fn(
+        source_code=source_code,
+        lang=active_lang,
+        input_fn=input_fn,
+        output_fn=output_fn,
+        stop_event=stop_event,
+    )
 
 
 def _translate_source(code: str, gen_module: str | None = None, lang: str | None = None):

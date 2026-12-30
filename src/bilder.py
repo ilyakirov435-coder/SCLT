@@ -11,9 +11,21 @@ APP_NAME = "SCLT"
 APP_VERSION = "0.0.2"
 
 ENTRY_FILE = ROOT / "main.py"
-ICON_FILE = ROOT / "icon.ico"
-INSTALL_ICON_FILE = ROOT / "install.ico"
-FONT_ZIP_FILE = ROOT / "JetBrainsMono-2.304.zip"
+ICONS_DIR = ROOT / "icons"
+ICON_FILE = ICONS_DIR / "icon.ico" if (ICONS_DIR / "icon.ico").is_file() else (ROOT / "icon.ico")
+INSTALL_ICON_FILE = (
+    ICONS_DIR / "install.ico" if (ICONS_DIR / "install.ico").is_file() else (ROOT / "install.ico")
+)
+
+FONT_DIR = ROOT / "jetBrainsMono"
+FONT_ZIP_FILE = (
+    FONT_DIR / "JetBrainsMono-2.304.zip"
+    if (FONT_DIR / "JetBrainsMono-2.304.zip").is_file()
+    else next(FONT_DIR.glob("*.zip"), ROOT / "JetBrainsMono-2.304.zip")
+    if FONT_DIR.is_dir()
+    else (ROOT / "JetBrainsMono-2.304.zip")
+)
+
 LANGS_DIR = ROOT / "langs"
 IDE_DIR = ROOT / "ide"
 TOTAL_DIR = ROOT / "total"
@@ -86,6 +98,15 @@ ESSENTIAL_FONT_NAMES = {
 }
 
 
+def _add_with_parents(imports: list[str], mod_name: str) -> None:
+    """Добавляет модуль и ВСЕ его родительские пакеты (важно для namespace-пакетов)."""
+    parts = mod_name.split(".")
+    for i in range(1, len(parts) + 1):
+        parent = ".".join(parts[:i])
+        if parent and parent not in imports:
+            imports.append(parent)
+
+
 def ensure_pyinstaller() -> None:
     try:
         import PyInstaller  # noqa: F401
@@ -95,43 +116,71 @@ def ensure_pyinstaller() -> None:
 
 
 def collect_ide_hidden_imports() -> list[str]:
-    imports: list[str] = [
+    imports: list[str] = []
+    # Базовые корни — важно явно указать ide.windows (namespace-пакет без __init__.py).
+    for mod in (
         "core",
         "ide",
-        "ide.window",
-        "ide.red",
-        "ide.analysis",
-        "ide.editor",
-    ]
+        "ide.mine_ide",
+        "ide.windows",
+        "ide.windows.main_window",
+        "ide.windows.analysis",
+        "ide.windows.settings",
+        "ide.windows.editor",
+        "ide.windows.dsl_test",
+        "ide.windows.dcl",
+    ):
+        _add_with_parents(imports, mod)
+
     if IDE_DIR.is_dir():
-        for py_file in sorted(IDE_DIR.glob("*.py")):
+        for py_file in sorted(IDE_DIR.rglob("*.py")):
             if py_file.name == "__init__.py":
-                continue
-            mod_name = f"ide.{py_file.stem}"
-            if mod_name not in imports:
-                imports.append(mod_name)
+                rel_pkg = py_file.parent.relative_to(ROOT)
+                mod_name = ".".join(rel_pkg.parts)
+            else:
+                rel_mod = py_file.with_suffix("").relative_to(ROOT)
+                mod_name = ".".join(rel_mod.parts)
+            _add_with_parents(imports, mod_name)
     return imports
 
 
 def collect_lang_hidden_imports() -> list[str]:
     imports: list[str] = []
-    if not LANGS_DIR.exists():
-        return imports
+    # Явно добавляем корни и промежуточные namespace-пакеты.
+    for mod in (
+        "langs",                       # namespace
+        "langs.genCpp",
+        "langs.genCpp.log",
+        "langs.genCpp.lang",           # namespace
+        "langs.genCpp.lang.main_parser",
+        "langs.genCpp.lang.compiler",
+        "langs.genCpp.lang.decompiler",
+        "langs.genCpp.lang.validator",
+        "langs.genCpp.lang.parser",    # namespace
+        "langs.genCpp.lang.parser.main_sim",
+        "langs.genCpp.lang.parser.blocks",
+        "langs.genCpp.lang.parser.expr",
+        "langs.genCpp.lang.parser.importer",
+        "langs.genCpp.lang.parser.statements",
+        "langs.genCpp.lang.parser.simulation",  # namespace
+        "langs.genCpp.lang.parser.simulation.sim_models",
+        "langs.genCpp.lang.parser.simulation.sim_expr",
+        "langs.genCpp.lang.parser.simulation.sim_exec",
+    ):
+        _add_with_parents(imports, mod)
 
-    for pkg_dir in sorted(LANGS_DIR.iterdir()):
-        if not pkg_dir.is_dir() or pkg_dir.name.startswith(("__", ".")):
-            continue
-        pkg_name = pkg_dir.name
-        imports.append(f"langs.{pkg_name}")
-        for py_file in sorted(pkg_dir.rglob("*.py")):
-            if py_file.name == "__init__.py":
-                rel_pkg = py_file.parent.relative_to(LANGS_DIR)
-                mod_name = "langs." + ".".join(rel_pkg.parts)
-            else:
-                rel_mod = py_file.with_suffix("").relative_to(LANGS_DIR)
-                mod_name = "langs." + ".".join(rel_mod.parts)
-            if mod_name not in imports:
-                imports.append(mod_name)
+    if LANGS_DIR.exists():
+        for pkg_dir in sorted(LANGS_DIR.iterdir()):
+            if not pkg_dir.is_dir() or pkg_dir.name.startswith(("__", ".")):
+                continue
+            for py_file in sorted(pkg_dir.rglob("*.py")):
+                if py_file.name == "__init__.py":
+                    rel_pkg = py_file.parent.relative_to(LANGS_DIR)
+                    mod_name = "langs." + ".".join(rel_pkg.parts)
+                else:
+                    rel_mod = py_file.with_suffix("").relative_to(LANGS_DIR)
+                    mod_name = "langs." + ".".join(rel_mod.parts)
+                _add_with_parents(imports, mod_name)
     return imports
 
 
@@ -174,7 +223,7 @@ def ensure_source_ide_config() -> Path:
         insert_idx = 0
         for idx, line in enumerate(lines):
             s = line.strip()
-            if s.startswith(('"light"', "'light'", '"dark"', "'dark'")):
+            if s.startswith(('"light"', "'light'", '"dark"', "'dark")):
                 break
             if s:
                 insert_idx = idx + 1
@@ -206,7 +255,6 @@ def extract_jetbrains_fonts(target_dir: Path) -> int:
             member_path = Path(member.filename)
             if "__MACOSX" in member_path.parts or member_path.name.startswith("."):
                 continue
-            # Берём только основные начертания, исключая Variable и десятки лишних весов
             if member_path.name.lower() not in ESSENTIAL_FONT_NAMES:
                 continue
             out_file = dst_fonts / member_path.name
@@ -216,7 +264,11 @@ def extract_jetbrains_fonts(target_dir: Path) -> int:
                 shutil.copyfileobj(src, dst)
             extracted += 1
 
-    print(f"[OK] Extracted {extracted} essential JetBrains Mono font files into bundle.")
+    if extracted == 0:
+        print(f"[WARN] No essential JetBrains Mono files found in {FONT_ZIP_FILE}. "
+              f"Expected one of: {sorted(ESSENTIAL_FONT_NAMES)}")
+    else:
+        print(f"[OK] Extracted {extracted} essential JetBrains Mono font files into bundle.")
     return extracted
 
 
@@ -271,7 +323,8 @@ def prepare_bundle_files(target_dir: Path) -> None:
     elif not dst_compilers.exists():
         dst_compilers.write_text("", encoding="utf-8")
 
-    # 4. Внешняя папка langs/
+    # 4. Внешняя папка langs/ — полный набор .py, чтобы была возможность править на месте.
+    #    Но namespace-родители всё равно должны быть в PYZ (см. collect_lang_hidden_imports).
     if LANGS_DIR.is_dir():
         dst_langs = target_dir / "langs"
         if dst_langs.exists():
@@ -291,7 +344,6 @@ def prepare_bundle_files(target_dir: Path) -> None:
 
 
 def pack_payload_zip(bundle_dir: Path, zip_path: Path) -> None:
-    # Максимальный уровень сжатия compresslevel=9
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
         for file_path in sorted(bundle_dir.rglob("*")):
             if file_path.is_file():
@@ -740,6 +792,9 @@ def build() -> None:
 
     hidden_imports = collect_ide_hidden_imports()
     hidden_imports.extend(collect_lang_hidden_imports())
+    # Дедупликация с сохранением порядка
+    seen: set[str] = set()
+    hidden_imports = [m for m in hidden_imports if not (m in seen or seen.add(m))]
 
     cmd_app = [
         sys.executable,
@@ -769,8 +824,6 @@ def build() -> None:
         cmd_app.extend(["--icon", str(ICON_FILE)])
         cmd_app.extend(["--add-data", f"{ICON_FILE};."])
 
-    # Не дублируем langs/ и ide/ через --add-data внутри SCLT.exe,
-    # так как они уже упакованы в payload.zip и лежат рядом с SCLT.exe.
     cmd_app.append(str(ENTRY_FILE))
 
     try:

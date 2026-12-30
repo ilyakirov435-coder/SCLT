@@ -66,6 +66,20 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "gen_mem_take": "    // [MEMORY_RULE: ПРАВО ВЛАДЕНИЯ (take) передано для: {params} - ОБЯЗАТЕЛЬНО освободи через delete / delete[] / close!]",
         "gen_mem_borrow": "    // [MEMORY_RULE: ТОЛЬКО ЧТЕНИЕ/ИСПОЛЬЗОВАНИЕ для: {params} - ЗАПРЕЩЕНО вызывать delete/free!]",
         "gen_free_abstract": "{indent}// [SCLT: сущность {kind} '{name}' освобождена]",
+
+        # --- Симулятор DSL ---
+        "sim_undef_func": "Строка {line}: Функция '{name}' не определена.",
+        "sim_recursion_limit": "Строка {line}: Превышен предел рекурсии ({limit}).",
+        "sim_args_mismatch": "Строка {line}: Функция '{name}' ожидает {expected} аргументов, передано {got}.",
+        "sim_loop_limit": "Строка {line}: Превышен лимит итераций ({limit}).",
+        "sim_not_iterable": "Строка {line}: Значение не итерируемо.",
+        "sim_attr_err": "Строка {line}: У объекта типа {name} нет атрибута '{attr}'.",
+        "sim_not_indexable": "Строка {line}: '{name}' не поддерживает индексацию.",
+        "sim_type_err": "Строка {line}: Ошибка типа: {detail}.",
+        "sim_index_err": "Строка {line}: Индекс {index} вне диапазона (размер {size}).",
+        "sim_div_zero": "Строка {line}: Деление на ноль.",
+        "sim_undef_var": "Строка {line}: Переменная '{name}' не определена.",
+        "sim_bad_condition_input": "Строка {line}: Некорректный ответ '{val}' на условие: {cond}.",
     },
     "eng": {
         "alloc_exists": "Line {line}: Variable '{name}' is already allocated (memory/resource leak on overwrite).",
@@ -130,6 +144,20 @@ MESSAGES: Dict[str, Dict[str, str]] = {
         "gen_mem_take": "    // [MEMORY_RULE: OWNERSHIP (take) transferred for: {params} - MUST be freed via delete / delete[] / close!]",
         "gen_mem_borrow": "    // [MEMORY_RULE: READ-ONLY / BORROWED for: {params} - DO NOT call delete/free!]",
         "gen_free_abstract": "{indent}// [SCLT: {kind} '{name}' freed]",
+
+        # --- DSL simulator ---
+        "sim_undef_func": "Line {line}: Undefined function '{name}'.",
+        "sim_recursion_limit": "Line {line}: Recursion limit exceeded ({limit}).",
+        "sim_args_mismatch": "Line {line}: Function '{name}' expects {expected} arguments, got {got}.",
+        "sim_loop_limit": "Line {line}: Loop iteration limit exceeded ({limit}).",
+        "sim_not_iterable": "Line {line}: Value is not iterable.",
+        "sim_attr_err": "Line {line}: Object of type {name} has no attribute '{attr}'.",
+        "sim_not_indexable": "Line {line}: '{name}' is not indexable.",
+        "sim_type_err": "Line {line}: Type error: {detail}.",
+        "sim_index_err": "Line {line}: Index {index} out of range (size {size}).",
+        "sim_div_zero": "Line {line}: Division by zero.",
+        "sim_undef_var": "Line {line}: Variable '{name}' is undefined.",
+        "sim_bad_condition_input": "Line {line}: Invalid answer '{val}' for condition: {cond}.",
     },
 }
 
@@ -155,7 +183,10 @@ def get_message(lang: str, key: str, **kwargs: Any) -> str:
     norm = normalize_lang(lang)
     table = MESSAGES.get(norm, MESSAGES["eng"])
     template = table.get(key, MESSAGES["eng"].get(key, key))
-    return template.format(**kwargs) if kwargs else template
+    try:
+        return template.format(**kwargs) if kwargs else template
+    except (KeyError, IndexError):
+        return template
 
 
 msg = get_message
