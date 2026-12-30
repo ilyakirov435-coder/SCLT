@@ -1,2 +1,0 @@
-name: cpp;
-file: .cpp;
