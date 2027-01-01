@@ -12,12 +12,17 @@
 </div>
 
 ---
+**SCLT** (**S**keleton **C**ode & **L**ogic **T**ranslator) is a lightweight DSL that compiles to C++ and runs in an interactive console (**DCL**). Built for **AI-assisted development**: write concise logic in DSL, and the compiler generates a C++ skeleton with `AI_TASK` / `AI_EVAL` markers for AI completion.
 
-## Overview
+## Features
+- **DSL → C++ Compiler & Decompiler** — two-way translation with syntax and memory analysis.
+- **DCL Simulator** — interactive console to run and test DSL scripts directly.
+- **AI Markers** — native `arg()` prompts and interactive `1/0` AI conditions.
+- **Extensible Architecture** — custom target language packages, external C++ modules, and themes.
 
-**SCLT** is a declarative domain-specific language (DSL) and development environment for generating **memory-safe C++17 skeletons** intended for AI completion. The architecture is modular and extensible to other target languages and external compilers.
+> **Documentation**
+> Full syntax, examples, hotkeys, and package guides are available in the **[SCLT Wiki](wiki)**.
 
-It lets you define architecture, abstract actions, stack/heap memory ownership rules, and file operations, while a built-in inspector verifies AI-generated code for leaks and contract compliance.
 
 ---
 
