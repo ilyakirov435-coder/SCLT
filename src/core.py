@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-link: str = "https://github.com/ilyakirov435-coder/SCLT"
+link: str = "https://github.com/ilyakirov435-coder/SCLT/wiki"
 
 
 def get_app_dir() -> Path:
