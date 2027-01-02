@@ -21,7 +21,7 @@
 - **Extensible Architecture** — custom target language packages, external C++ modules, and themes.
 
 > **Documentation**
-> Full syntax, examples, hotkeys, and package guides are available in the **[SCLT Wiki](wiki)**.
+> Full syntax, examples, hotkeys, and package guides are available in the **[SCLT Wiki](https://github.com/ilyakirov435-coder/SCLT/wiki)**.
 
 
 ---
