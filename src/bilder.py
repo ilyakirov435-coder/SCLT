@@ -45,51 +45,22 @@ DEFAULT_CONFIG_TEXT = (
     "THEME: dark\n"
 )
 
-# Тяжёлые стандартные модули, не нужные инсталлятору (экономит ~4-6 МБ)
 SETUP_EXCLUDES = [
-    "unittest",
-    "pydoc",
-    "doctest",
-    "test",
-    "email",
-    "http",
-    "urllib",
-    "xml",
-    "xmlrpc",
-    "ssl",
-    "_ssl",
-    "sqlite3",
-    "ftplib",
-    "imaplib",
-    "poplib",
-    "smtplib",
-    "telnetlib",
-    "asyncio",
-    "multiprocessing",
-    "concurrent",
-    "difflib",
-    "pdb",
-    "numpy",
-    "pandas",
-    "PIL",
+    "unittest", "pydoc", "doctest", "test",
+    "email", "http", "urllib", "xml", "xmlrpc",
+    "ssl", "_ssl", "sqlite3",
+    "ftplib", "imaplib", "poplib", "smtplib", "telnetlib",
+    "asyncio", "multiprocessing", "concurrent",
+    "difflib", "pdb",
+    "numpy", "pandas", "PIL",
 ]
 
-# Базовые исключения для основного приложения (не затрагивающие tkinter/stdlib IDE)
 APP_EXCLUDES = [
-    "unittest",
-    "pydoc",
-    "doctest",
-    "test",
-    "sqlite3",
-    "pdb",
-    "numpy",
-    "pandas",
-    "matplotlib",
-    "scipy",
-    "torch",
+    "unittest", "pydoc", "doctest", "test",
+    "sqlite3", "pdb",
+    "numpy", "pandas", "matplotlib", "scipy", "torch",
 ]
 
-# Оставляем только базовые начертания шрифта вместо всех 30+ вариантов из архива
 ESSENTIAL_FONT_NAMES = {
     "jetbrainsmono-regular.ttf",
     "jetbrainsmono-bold.ttf",
@@ -100,7 +71,6 @@ ESSENTIAL_FONT_NAMES = {
 
 
 def _add_with_parents(imports: list[str], mod_name: str) -> None:
-    """Добавляет модуль и ВСЕ его родительские пакеты (важно для namespace-пакетов)."""
     parts = mod_name.split(".")
     for i in range(1, len(parts) + 1):
         parent = ".".join(parts[:i])
@@ -118,7 +88,6 @@ def ensure_pyinstaller() -> None:
 
 def collect_ide_hidden_imports() -> list[str]:
     imports: list[str] = []
-    # Базовые корни — важно явно указать ide.windows (namespace-пакет без __init__.py).
     for mod in (
         "core",
         "ide",
@@ -146,61 +115,38 @@ def collect_ide_hidden_imports() -> list[str]:
 
 
 def collect_lang_hidden_imports() -> list[str]:
+    """
+    В PYZ включаем ТОЛЬКО namespace-корни `langs` и `langs.genCpp`, чтобы
+    PyInstaller корректно распознавал `langs` как пакет.
+
+    Все остальные модули (`langs.genCpp.inspector.*`, `validator`, `highlighter`,
+    `dsl_test`, `lang/parser/*` и т.д.) грузятся runtime-hook'ом из внешней
+    папки `langs/` (расположенной рядом с `SCLT.exe` или в `_MEIPASS/langs`).
+    Это гарантирует, что правки `.py`-файлов в `langs/` подхватываются без
+    пересборки `.exe`.
+    """
     imports: list[str] = []
-    # Явно добавляем корни, модули верхнего уровня (dsl_test, highlighter, main_inspector, prompts)
-    # и промежуточные namespace-пакеты.
     for mod in (
-        "langs",                                     # namespace
+        "langs",
         "langs.genCpp",
-        "langs.genCpp.dsl_test",
-        "langs.genCpp.highlighter",
-        "langs.genCpp.log",
-        "langs.genCpp.main_inspector",
-        "langs.genCpp.prompts",
-        "langs.genCpp.inspector",                    # namespace
-        "langs.genCpp.inspector.cpp_lexer",
-        "langs.genCpp.inspector.report",
-        "langs.genCpp.inspector.validator_cpp",
-        "langs.genCpp.lang",                         # namespace
-        "langs.genCpp.lang.main_parser",
-        "langs.genCpp.lang.compiler",
-        "langs.genCpp.lang.decompiler",
-        "langs.genCpp.lang.validator",
-        "langs.genCpp.lang.parser",                  # namespace
-        "langs.genCpp.lang.parser.main_sim",
-        "langs.genCpp.lang.parser.blocks",
-        "langs.genCpp.lang.parser.expr",
-        "langs.genCpp.lang.parser.importer",
-        "langs.genCpp.lang.parser.statements",
-        "langs.genCpp.lang.parser.simulation",       # namespace
-        "langs.genCpp.lang.parser.simulation.sim_models",
-        "langs.genCpp.lang.parser.simulation.sim_expr",
-        "langs.genCpp.lang.parser.simulation.sim_exec",
     ):
         _add_with_parents(imports, mod)
-
-    if LANGS_DIR.exists():
-        for pkg_dir in sorted(LANGS_DIR.iterdir()):
-            if not pkg_dir.is_dir() or pkg_dir.name.startswith(("__", ".")):
-                continue
-            for py_file in sorted(pkg_dir.rglob("*.py")):
-                if py_file.name == "__init__.py":
-                    rel_pkg = py_file.parent.relative_to(LANGS_DIR)
-                    mod_name = "langs." + ".".join(rel_pkg.parts)
-                else:
-                    rel_mod = py_file.with_suffix("").relative_to(LANGS_DIR)
-                    mod_name = "langs." + ".".join(rel_mod.parts)
-                _add_with_parents(imports, mod_name)
     return imports
 
 
 def write_runtime_hook(hook_path: Path) -> None:
     """
-    Перехватывает импорт пакета langs.* в замороженном .exe так, чтобы Python
-    всегда загружал актуальные .py файлы из папки langs/ рядом с SCLT.exe
-    (или из _MEIPASS/langs) в обход встроенного PYZ-архива PyInstaller,
-    а также добавляет в sys.path нужные подкаталоги langs/<pkg>/lang и parser
-    в строгом порядке без перекрытия одноимённых модулей.
+    Runtime hook: перехватывает импорт `langs.*` в собранном `.exe`.
+
+    Логика:
+      1. Находит папку `langs/` — рядом с exe или в `_MEIPASS`.
+      2. Регистрирует свой MetaPathFinder ДО FrozenImporter, чтобы Python грузил
+         `langs.*` из файлов, а не из PYZ-архива.
+      3. Добавляет в `sys.path` КАЖДЫЙ каталог внутри `langs/<pkg>/`, чтобы
+         работали и абсолютные (`langs.genCpp.inspector.validator_cpp`), и
+         относительные импорты внутри пакета.
+      4. Сбрасывает уже закэшированные `langs.*` из `sys.modules`, чтобы
+         избежать «залипших» старых модулей из PYZ.
     """
     hook_code = '''from __future__ import annotations
 
@@ -211,90 +157,125 @@ from pathlib import Path
 import sys
 
 
-def _find_external_langs_root() -> Path | None:
+def _candidate_bases() -> list[Path]:
     bases: list[Path] = []
     if getattr(sys, "frozen", False):
         bases.append(Path(sys.executable).resolve().parent)
-        if hasattr(sys, "_MEIPASS"):
-            bases.append(Path(getattr(sys, "_MEIPASS")).resolve())
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            bases.append(Path(meipass).resolve())
     else:
         bases.append(Path(__file__).resolve().parent)
+    return bases
 
-    for base in bases:
+
+def _find_langs_root() -> Path | None:
+    for base in _candidate_bases():
         if (base / "langs").is_dir():
             return base
     return None
 
 
 class _ExternalLangsFinder(importlib.abc.MetaPathFinder):
+    """Грузит langs.* из файловой системы (внешняя папка langs/) в обход PYZ."""
+
     def __init__(self, base_dir: Path) -> None:
         self.base_dir = base_dir
+        self._name = "sclt_external_langs_finder"
 
     def find_spec(self, fullname: str, path=None, target=None):
         if fullname != "langs" and not fullname.startswith("langs."):
             return None
+
         rel = Path(*fullname.split("."))
         pkg_dir = self.base_dir / rel
         init_py = pkg_dir / "__init__.py"
-        if init_py.is_file():
-            return importlib.util.spec_from_file_location(
+        mod_py = self.base_dir / rel.with_suffix(".py")
+
+        # 1) Обычный пакет с __init__.py
+        if pkg_dir.is_dir() and init_py.is_file():
+            spec = importlib.util.spec_from_file_location(
                 fullname,
                 str(init_py),
                 submodule_search_locations=[str(pkg_dir)],
             )
-        mod_py = self.base_dir / rel.with_suffix(".py")
+            return spec
+
+        # 2) Обычный модуль .py
         if mod_py.is_file():
             return importlib.util.spec_from_file_location(fullname, str(mod_py))
+
+        # 3) namespace-пакет (директория без __init__.py)
         if pkg_dir.is_dir():
             spec = importlib.machinery.ModuleSpec(fullname, loader=None, is_package=True)
             spec.submodule_search_locations = [str(pkg_dir)]
             return spec
+
         return None
 
 
-def _register_lang_paths() -> None:
-    base = _find_external_langs_root()
+def _reset_cached_langs() -> None:
+    """Удаляет уже загруженные langs.* из sys.modules, чтобы перечитать их с диска."""
+    for key in [k for k in list(sys.modules) if k == "langs" or k.startswith("langs.")]:
+        try:
+            del sys.modules[key]
+        except KeyError:
+            pass
+
+
+def _install_paths(base: Path) -> None:
+    """Добавляет в sys.path корень langs/ и все вложенные каталоги пакетов."""
+
+    # Корень (для `import langs`).
+    root_str = str(base)
+    if root_str in sys.path:
+        sys.path.remove(root_str)
+    sys.path.insert(0, root_str)
+
+    # Все подкаталоги langs/<pkg>/... — чтобы работали относительные импорты
+    # вроде `from validator import ...` и `from .inspector import ...`
+    # независимо от точки входа.
+    added: list[str] = []
+    langs_dir = base / "langs"
+    if langs_dir.is_dir():
+        for sub in sorted(langs_dir.rglob("*")):
+            if sub.is_dir() and not sub.name.startswith(("__", ".")):
+                s = str(sub)
+                if s not in sys.path:
+                    sys.path.append(s)
+                    added.append(s)
+
+    # Чистим возможные дубли
+    seen: set[str] = set()
+    dedup: list[str] = []
+    for s in sys.path:
+        if s not in seen:
+            seen.add(s)
+            dedup.append(s)
+    sys.path[:] = dedup
+
+
+def _bootstrap() -> None:
+    base = _find_langs_root()
     if base is None:
         return
 
-    base_str = str(base)
-    if base_str in sys.path:
-        sys.path.remove(base_str)
-    sys.path.insert(0, base_str)
+    _reset_cached_langs()
+    _install_paths(base)
 
-    # Ставим файловый finder для langs.* раньше PyInstaller FrozenImporter
-    if not any(isinstance(f, _ExternalLangsFinder) for f in sys.meta_path):
-        sys.meta_path.insert(0, _ExternalLangsFinder(base))
-
-    # Удаляем уже закэшированные замороженные модули langs, если они успели попасть в sys.modules
-    for mod_key in [k for k in sys.modules if k == "langs" or k.startswith("langs.")]:
-        del sys.modules[mod_key]
-
-    langs_dir = base / "langs"
-    for pkg_dir in sorted(langs_dir.iterdir()):
-        if not pkg_dir.is_dir() or pkg_dir.name.startswith(("__", ".")):
-            continue
-        # Строгий порядок: сначала parser и simulation, затем lang и inspector
-        for sub_dir in (
-            pkg_dir / "lang" / "parser",
-            pkg_dir / "lang" / "parser" / "simulation",
-            pkg_dir / "lang",
-            pkg_dir / "inspector",
-            pkg_dir,
-        ):
-            if sub_dir.is_dir():
-                s = str(sub_dir)
-                if s not in sys.path:
-                    sys.path.append(s)
+    # Ставим свой finder в НАЧАЛО sys.meta_path — раньше FrozenImporter.
+    for f in list(sys.meta_path):
+        if getattr(f, "_name", "") == "sclt_external_langs_finder":
+            sys.meta_path.remove(f)
+    sys.meta_path.insert(0, _ExternalLangsFinder(base))
 
 
-_register_lang_paths()
+_bootstrap()
 '''
     hook_path.write_text(hook_code, encoding="utf-8")
 
 
 def find_source_config() -> Path | None:
-    """Ищет актуальный config.txt в ide/ или корне проекта."""
     candidates = (
         IDE_DIR / "config.txt",
         ROOT / "config.txt",
@@ -308,7 +289,6 @@ def find_source_config() -> Path | None:
 
 
 def ensure_source_ide_config() -> Path:
-    """Гарантирует наличие актуального config.txt с параметрами LANG и THEME."""
     IDE_DIR.mkdir(parents=True, exist_ok=True)
     target_cfg = IDE_DIR / "config.txt"
     existing = find_source_config()
@@ -332,7 +312,7 @@ def ensure_source_ide_config() -> Path:
         insert_idx = 0
         for idx, line in enumerate(lines):
             s = line.strip()
-            if s.startswith(('"light"', "'light'", '"dark"', "'dark")):
+            if s.startswith(('"light"', "'light'", '"dark"', "'dark'")):
                 break
             if s:
                 insert_idx = idx + 1
@@ -348,7 +328,6 @@ def ensure_source_ide_config() -> Path:
 
 
 def extract_jetbrains_fonts(target_dir: Path) -> int:
-    """Извлекает только основные .ttf начертания JetBrains Mono из архива (экономит ~10 МБ)."""
     if not FONT_ZIP_FILE.is_file():
         print(f"[WARN] Font archive not found: {FONT_ZIP_FILE}")
         return 0
@@ -384,7 +363,7 @@ def extract_jetbrains_fonts(target_dir: Path) -> int:
 def prepare_bundle_files(target_dir: Path) -> None:
     src_cfg = ensure_source_ide_config()
 
-    # 1. Папка total
+    # 1. total/
     dst_total = target_dir / "total"
     dst_total.mkdir(parents=True, exist_ok=True)
     if TOTAL_DIR.is_dir():
@@ -398,7 +377,7 @@ def prepare_bundle_files(target_dir: Path) -> None:
             elif not dst_item.exists():
                 shutil.copy2(item, dst_item)
 
-    # 2. Папка extension
+    # 2. extension/
     dst_ext = target_dir / "extension"
     dst_ext.mkdir(parents=True, exist_ok=True)
     if EXTENSION_DIR.is_dir():
@@ -417,7 +396,7 @@ def prepare_bundle_files(target_dir: Path) -> None:
             else:
                 shutil.copy2(item, dst_item)
 
-    # 3. Конфиги IDE: единый источник истины — ide/config.txt
+    # 3. ide/ — config.txt + compilers.txt
     dst_ide = target_dir / "ide"
     dst_ide.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src_cfg, dst_ide / "config.txt")
@@ -432,8 +411,7 @@ def prepare_bundle_files(target_dir: Path) -> None:
     elif not dst_compilers.exists():
         dst_compilers.write_text("", encoding="utf-8")
 
-    # 4. Внешняя папка langs/ — полный набор .py, чтобы была возможность править на месте.
-    #    Но namespace-родители всё равно должны быть в PYZ (см. collect_lang_hidden_imports).
+    # 4. langs/ — копируем ПОЛНОСТЬЮ (включая __init__.py всех уровней)
     if LANGS_DIR.is_dir():
         dst_langs = target_dir / "langs"
         if dst_langs.exists():
@@ -444,11 +422,22 @@ def prepare_bundle_files(target_dir: Path) -> None:
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
         )
 
-    # 5. Иконка приложения
+        # Санити-чек: inspector/__init__.py должен существовать
+        for pkg in ("genCpp",):
+            insp_init = dst_langs / pkg / "inspector" / "__init__.py"
+            if not insp_init.is_file():
+                print(f"[WARN] {insp_init} missing after copy — analysis may fail!")
+            insp_dir = dst_langs / pkg / "inspector"
+            if insp_dir.is_dir():
+                for required in ("cpp_lexer.py", "validator_cpp.py", "report.py"):
+                    if not (insp_dir / required).is_file():
+                        print(f"[WARN] {insp_dir / required} missing — analysis may fail!")
+
+    # 5. icon.ico
     if ICON_FILE.is_file():
         shutil.copy2(ICON_FILE, target_dir / "icon.ico")
 
-    # 6. Шрифты JetBrains Mono из архива
+    # 6. fonts
     extract_jetbrains_fonts(target_dir)
 
 
@@ -520,7 +509,6 @@ def _default_install_dir() -> Path:
 
 
 def _install_fonts_windows(fonts_dir: Path) -> int:
-    """Устанавливает шрифты .ttf/.otf для текущего пользователя Windows без прав администратора."""
     if sys.platform != "win32" or not fonts_dir.is_dir():
         return 0
 
@@ -796,7 +784,7 @@ class SetupWizard(tk.Tk):
                     except OSError:
                         pass
 
-                # Полностью очищаем старую папку langs/ перед распаковкой, чтобы не оставались устаревшие файлы
+                # Полностью чистим langs/ перед распаковкой, чтобы не оставлять устаревшие модули
                 old_langs_dir = target_dir / "langs"
                 if old_langs_dir.is_dir():
                     shutil.rmtree(old_langs_dir, ignore_errors=True)
@@ -907,7 +895,6 @@ def build() -> None:
 
     hidden_imports = collect_ide_hidden_imports()
     hidden_imports.extend(collect_lang_hidden_imports())
-    # Дедупликация с сохранением порядка
     seen: set[str] = set()
     hidden_imports = [m for m in hidden_imports if not (m in seen or seen.add(m))]
 
@@ -941,8 +928,7 @@ def build() -> None:
         cmd_app.extend(["--icon", str(ICON_FILE)])
         cmd_app.extend(["--add-data", f"{ICON_FILE};."])
 
-    # Упаковываем папку langs как единое дерево данных _MEIPASS/langs (без дублирования в корень _MEIPASS),
-    # чтобы в _MEIPASS не создавались пустые верхнеуровневые заглушки вроде _MEI.../validator.py.
+    # Упаковываем langs/ как дерево данных в _MEIPASS/langs
     if LANGS_DIR.is_dir():
         cmd_app.extend(["--add-data", f"{LANGS_DIR};langs"])
 
